@@ -2,9 +2,15 @@ import type { ProviderQuota, ProviderQuotaBucket, ProviderQuotaGroup } from "../
 import type { AccountName } from "./account.ts";
 import { bucketFamily, type ModelFamily } from "./family.ts";
 
+/**
+ * What the pool knows of an account's quota: a live reading, `unprobed` when it did not ask (a lone enabled
+ * account), or `failed` when it asked and got no reading (proxy down, timeout, a refused sign-in).
+ */
+export type CandidateQuota = ProviderQuota | "unprobed" | "failed";
+
 export type Candidate = {
   readonly name: AccountName;
-  readonly quota: ProviderQuota | null;
+  readonly quota: CandidateQuota;
   readonly liveThreads: number;
 };
 
@@ -157,15 +163,21 @@ function compareKeys(a: readonly number[], b: readonly number[]): number {
 /**
  * Picks an account for `family` (or across all families when the model is not known yet).
  * Accounts with known room rank before unknown ones, by `rankKey`; fewer live threads break ties.
+ * An account whose probe failed is picked only when no account's quota could be read: it most
+ * likely fails the thread, while an account known to be out says when the pool has room again.
  */
 export function pickAccount(candidates: readonly Candidate[], family: ModelFamily | null = null, now: Date = new Date()): Pick {
   if (candidates.length === 0) return { ok: false, reason: "no-authenticated-account" };
-  const evaluated = candidates.map((candidate) => ({ ...candidate, room: accountRoom(candidate.quota, family) }));
-  const usable = evaluated.filter((candidate) => candidate.room === null || candidate.room.usable);
+  const evaluated = candidates.map((candidate) => ({
+    ...candidate,
+    room: typeof candidate.quota === "string" ? null : accountRoom(candidate.quota, family),
+  }));
+  const readable = evaluated.filter((candidate) => candidate.quota !== "failed");
+  const usable = (readable.length > 0 ? readable : evaluated).filter((candidate) => candidate.room === null || candidate.room.usable);
   if (usable.length === 0) {
     const resets = evaluated
       .flatMap((candidate) => {
-        const at = candidate.quota === null ? null : usableAgainAt(candidate.quota, family);
+        const at = typeof candidate.quota === "string" ? null : usableAgainAt(candidate.quota, family);
         return at === null ? [] : [{ account: candidate.name, at }];
       })
       .sort((a, b) => a.at.localeCompare(b.at));
