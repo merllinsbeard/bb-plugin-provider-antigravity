@@ -4,7 +4,7 @@ import { bucketFamily, type ModelFamily } from "./family.ts";
 
 /**
  * What the pool knows of an account's quota: a live reading; `failed` when the probe showed that agy cannot serve
- * the account either (its sign-in expired, its proxy is down); `unknown` when the pool did not ask (a lone enabled
+ * the account either (its sign-in expired, its proxy is down, Google locked it for verification); `unknown` when the pool did not ask (a lone enabled
  * account) or could not read the quota for another reason. agy -p fails on location for an account that serves
  * ACP in full, so an unreadable quota alone says nothing about the account.
  */
@@ -12,7 +12,8 @@ export type CandidateQuota = ProviderQuota | "unknown" | "failed";
 
 export function candidateQuota(outcome: ProbeOutcome): CandidateQuota {
   if (outcome.ok) return outcome.quota;
-  return outcome.failure.status === "expired" || outcome.failure.status === "proxy_down" ? "failed" : "unknown";
+  const { status } = outcome.failure;
+  return status === "expired" || status === "proxy_down" || status === "verification_required" ? "failed" : "unknown";
 }
 
 export type Candidate = {

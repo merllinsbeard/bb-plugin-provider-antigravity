@@ -167,6 +167,7 @@ describe("pickAccount", () => {
     const failed = (failure: Parameters<typeof candidateQuota>[0] & { ok: false }) => candidateQuota(failure);
     expect(failed({ ok: false, failure: { status: "expired" } })).toBe("failed");
     expect(failed({ ok: false, failure: { status: "proxy_down", message: "proxy 127.0.0.1:9 failed; quota was not read." } })).toBe("failed");
+    expect(failed({ ok: false, failure: { status: "verification_required" } })).toBe("failed");
     expect(failed({ ok: false, failure: { status: "error", message: "agy /usage exited with code 1: agy reported status ERROR" } })).toBe("unknown");
     expect(failed({ ok: false, failure: { status: "error", message: "agy did not answer /usage within 20 s." } })).toBe("unknown");
   });
@@ -759,6 +760,16 @@ describe("agy-pool launcher", () => {
       expect(run.code).toBe(0);
       expect(accountOf(run.stdout)).toBe("frank");
       expect(existsSync(path.join(accountDir("frank"), "agy-pool-disabled"))).toBe(false);
+    });
+
+    it("keeps a thread off an account its own pick finds locked, next to an account only print mode refuses", async () => {
+      account(stateDir(), { usage: { gemini5h: 0, geminiWeekly: 0.5 } });
+      account(accountDir("acc3"), { usage: { gemini5h: 1, geminiWeekly: 1 }, label: "acc3", print: "verify" });
+      account(accountDir("frank"), { usage: { gemini5h: 1, geminiWeekly: 1 }, label: "frank", print: "location" });
+      const run = await launch({ BB_THREAD_ID: "thr_fresh_lock" });
+      expect(run.code).toBe(0);
+      expect(accountOf(run.stdout)).toBe("frank");
+      expect(disabledReason(accountDir("acc3"))).toMatch(/^verification required/);
     });
 
     it("runs a print prompt again elsewhere when its account needs verification, without marking quota", async () => {
