@@ -29,7 +29,8 @@ export function parseProxyUrl(text: string): ProxyRoute | Unusable {
   const defaultPort = SCHEMES[url.protocol];
   if (defaultPort === undefined) return invalid(`uses ${url.protocol} (expected http, https or socks5)`);
   if (url.hostname === "") return invalid("has no host");
-  if (url.pathname !== "/" || url.search !== "" || url.hash !== "") return invalid("must not carry a path or query");
+  // socks5: is not a WHATWG special scheme, so `socks5://host:port` parses with an empty path, not "/".
+  if ((url.pathname !== "/" && url.pathname !== "") || url.search !== "" || url.hash !== "") return invalid("must not carry a path or query");
   return { kind: "proxy", url: raw, endpoint: `${url.hostname}:${url.port || defaultPort}` };
 }
 
