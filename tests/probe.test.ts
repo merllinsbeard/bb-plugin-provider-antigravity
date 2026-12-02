@@ -87,6 +87,12 @@ describe("probeQuota", () => {
     expect(await probeQuota(ports(exited(stdout, 1, `error: ${refusal}\n`)))).toEqual({ ok: false, failure: { status: "verification_required" } });
   });
 
+  it("keeps a print-mode location refusal an ordinary error, since that account still serves ACP prompts", async () => {
+    const refusal = "Eligibility check failed: Your current account is not eligible for Antigravity, because it is not currently available in your location.";
+    const outcome = await probeQuota(ports(exited(JSON.stringify({ status: "ERROR", response: "", error: refusal }), 1, `error: ${refusal}\n`)));
+    expect(outcome).toEqual({ ok: false, failure: { status: "error", message: expect.stringContaining("exited with code 1") } });
+  });
+
   it("takes the quota API's verification refusal as final without running agy", async () => {
     const p = ports(exited(liveJson), { readDirect: vi.fn(async () => ({ kind: "verification_required" as const })) });
     expect(await probeQuota(p)).toEqual({ ok: false, failure: { status: "verification_required" } });

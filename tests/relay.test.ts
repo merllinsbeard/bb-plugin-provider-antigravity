@@ -68,6 +68,8 @@ describe("exhaustion helpers", () => {
     expect(classifyRefusalError('{"reason":"VALIDATION_REQUIRED"}')).toBe("verification");
     expect(classifyRefusalError("RESOURCE_EXHAUSTED: Individual quota reached")).toBe("quota");
     expect(classifyRefusalError("session not found")).toBeNull();
+    // frank (a Russia-region Google account) fails agy -p with this but serves ACP prompts in full, so it must not count.
+    expect(classifyRefusalError("Eligibility check failed: Your current account is not eligible for Antigravity, because it is not currently available in your location.")).toBeNull();
   });
 
   it("parses reset durations and falls back to 15 minutes", () => {
@@ -511,6 +513,16 @@ describe("agy-pool ACP relay failover", () => {
       expect(chunks(r)).not.toContain("Verification Required");
       expect(disabledReason(accountDir("alt"))).toMatch(/^verification required/);
       expect(disabledReason(stateDir())).toMatch(/^verification required/);
+    });
+
+    it("names the locked account once when the session cannot open on the next one", async () => {
+      setupAccount(stateDir(), { gemini5h: 0.4, acpMode: "load-error" });
+      setupAccount(accountDir("alt"), { label: "alt", gemini5h: 0.9, acpMode: "verify" });
+
+      const r = startRelay("thr_verify_load_fails");
+      expect(await ask(r, await openSession(r), "Hi")).toBe(
+        'ERROR:agy-pool: account "alt" needs Google account verification and is disabled until `agy-pool enable alt`; moving the session to "default" failed at session/load: conversation store is locked',
+      );
     });
 
     it("keeps the owner's own reason on an account that was already disabled", async () => {

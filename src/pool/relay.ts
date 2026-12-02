@@ -412,7 +412,7 @@ class Relay {
     const locked = prompt.refusal?.kind === "verification";
     if (locked && from !== null) disableLocked(from);
     const outOf = prompt.family === null ? "quota" : `${familyLabel(prompt.family)} quota`;
-    const refusedFor = locked ? "needs Google account verification" : `is out of ${outOf}`;
+    const refusedFor = locked ? `needs Google account verification and is disabled until \`agy-pool enable ${from}\`` : `is out of ${outOf}`;
     // Set once agy runs on the target account; from then on the prompt can no longer go to the agy that had the session.
     let moved = false;
     // `reason` says why the prompt could not move: the pool's answer, or the error the new account gave.
@@ -421,7 +421,8 @@ class Relay {
       if (!alive) fail(-32603, "agy exited during account swap");
       // agy refused the prompt for quota and no account can take it, or the target could not open the session:
       // fail the turn rather than pass a refusal off as a reply or send the prompt to an agy without the session.
-      else if (locked) fail(-32000, `${verificationNeeded(from)} ${reason ?? "The prompt could not move to another account."}`);
+      // A failed move already names the locked account (`moveFailed`); otherwise lead with it, then the pool's reason.
+      else if (locked) fail(-32000, moved && reason !== undefined ? reason : `${verificationNeeded(from)} ${reason ?? "The prompt could not move to another account."}`);
       else if (response !== null || moved)
         fail(-32000, reason ?? `agy-pool: account "${from}" is out of ${outOf} and the prompt could not move to another account.`);
       // The prompt has not been sent yet; agy itself decides whether the account still serves it.

@@ -17,8 +17,7 @@ export async function probeAccount(
 ): Promise<ProbeOutcome> {
   if (account.disabled) return { ok: false, failure: { status: "disabled" } };
   if (!isUsable(account)) return { ok: false, failure: { status: "error", message: `agy-pool: ${account.egress.problem}` } };
-  const now = Date.now();
-  const cached = refresh ? null : readQuotaCache(account.dir, now);
+  const cached = refresh ? null : readQuotaCache(account.dir, Date.now());
   if (cached !== null) return cached;
   const outcome = await probeQuota({
     locateBinary,
@@ -27,6 +26,7 @@ export async function probeAccount(
     runPrint: createPrintRunner({ command: (binary, args) => accountCommand(paths, account, binary, args) }),
   });
   if (!outcome.ok && outcome.failure.status === "verification_required") disableForVerification(account);
-  else writeQuotaCache(account.dir, outcome, now);
+  // Stamped when the probe ended, so a slow one (agy's 20 s fallback) still gets its whole cache window.
+  else writeQuotaCache(account.dir, outcome, Date.now());
   return outcome;
 }
