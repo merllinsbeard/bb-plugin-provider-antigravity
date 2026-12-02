@@ -31,6 +31,7 @@ function failure(account: Account, outcome: Extract<ProbeOutcome, { ok: false }>
       const reason = account.disabledReason === null ? "" : ` (${account.disabledReason})`;
       return { status: "error", ...fields, message: `${account.name} is disabled${reason}. Run agy-pool enable ${account.name} to measure it again.` };
     }
+    case "proxy_down":
     case "error":
       return { status: "error", ...fields, message: `${account.name}: ${failure.message}` };
   }

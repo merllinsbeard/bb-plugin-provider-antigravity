@@ -412,7 +412,9 @@ class Relay {
     const locked = prompt.refusal?.kind === "verification";
     if (locked && from !== null) disableLocked(from);
     const outOf = prompt.family === null ? "quota" : `${familyLabel(prompt.family)} quota`;
-    const refusedFor = locked ? `needs Google account verification and is disabled until \`agy-pool enable ${from}\`` : `is out of ${outOf}`;
+    const refusedFor = locked
+      ? `needs Google account verification (403 VALIDATION_REQUIRED) and is disabled until \`agy-pool enable ${from}\``
+      : `is out of ${outOf}`;
     // Set once agy runs on the target account; from then on the prompt can no longer go to the agy that had the session.
     let moved = false;
     // `reason` says why the prompt could not move: the pool's answer, or the error the new account gave.

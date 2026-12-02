@@ -152,7 +152,7 @@ export async function probeQuota(ports: ProbePorts): Promise<ProbeOutcome> {
   if (binary === null) return { ok: false, failure: { status: "not_installed" } };
   if (!ports.hasAuthToken()) return { ok: false, failure: { status: "unauthenticated" } };
   const direct = await ports.readDirect();
-  if (direct.kind === "error") return { ok: false, failure: { status: "error", message: direct.message } };
+  if (direct.kind === "error" || direct.kind === "proxy_down") return { ok: false, failure: { status: direct.kind, message: direct.message } };
   if (direct.kind === "verification_required") return { ok: false, failure: { status: "verification_required" } };
   if (direct.kind === "read")
     return {

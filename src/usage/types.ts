@@ -39,6 +39,8 @@ export type ProbeFailure =
    * `disabled`: the account is out of the pool (`agy-pool disable`), so nobody asked Google.
    */
   | { readonly status: "not_installed" | "unauthenticated" | "expired" | "verification_required" | "disabled" }
+  /** The account's proxy failed: agy would fail closed on it too. */
+  | { readonly status: "proxy_down"; readonly message: string }
   | { readonly status: "error"; readonly message: string };
 
 export type ProbeOutcome =

@@ -44,7 +44,7 @@ const outcomeSchema = z.union([
     }),
   }),
   z.object({ ok: z.literal(false), failure: z.object({ status: z.literal("expired") }) }),
-  z.object({ ok: z.literal(false), failure: z.object({ status: z.literal("error"), message: z.string() }) }),
+  z.object({ ok: z.literal(false), failure: z.object({ status: z.enum(["error", "proxy_down"]), message: z.string() }) }),
 ]);
 
 const entrySchema = z.object({ version: z.literal(1), checkedAt: z.number(), outcome: outcomeSchema });
@@ -52,7 +52,8 @@ const entrySchema = z.object({ version: z.literal(1), checkedAt: z.number(), out
 /** How long an outcome may be served again, or null when the probe learned it without the network and repeats it for free. */
 function ttl(outcome: ProbeOutcome): number | null {
   if (outcome.ok) return READING_TTL_MS;
-  return outcome.failure.status === "error" || outcome.failure.status === "expired" ? FAILURE_TTL_MS : null;
+  const { status } = outcome.failure;
+  return status === "error" || status === "proxy_down" || status === "expired" ? FAILURE_TTL_MS : null;
 }
 
 /** The account's last probe while it is still fresh at `nowMs`, else null; a missing or unreadable file is a miss. */

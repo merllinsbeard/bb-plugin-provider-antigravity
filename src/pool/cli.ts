@@ -23,6 +23,7 @@ import { liveThreadCounts, readBindings } from "./bindings.ts";
 import { clearExhausted, exhaustionFile, markExhausted, readExhausted } from "./exhaustion.ts";
 import { parseModelFamily } from "./family.ts";
 import { resolveAccount } from "./launcher.ts";
+import { candidateQuota } from "./pick.ts";
 import { probeAccount } from "./probe-account.ts";
 import { clearQuotaCache } from "./quota-cache.ts";
 import { SINCE_WINDOWS, formatReport, parseSince, scanConversations, type Since } from "./stats.ts";
@@ -89,10 +90,7 @@ async function resolve(pidArg: string | undefined, rest: readonly string[]): Pro
   const resolution = await resolveAccount(
     {
       paths,
-      readQuota: async (account) => {
-        const outcome = await probeAccount(paths, account, () => agy);
-        return outcome.ok ? outcome.quota : null;
-      },
+      readQuota: async (account) => candidateQuota(await probeAccount(paths, account, () => agy)),
       exhausted: readExhausted(marks, new Date()),
       clearExhausted: (entries) => {
         clearExhausted(marks, entries);

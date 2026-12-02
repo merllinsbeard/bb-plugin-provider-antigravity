@@ -265,7 +265,7 @@ describe("direct quota API", () => {
     if (acc.egress.kind !== "proxy") throw new Error("expected a proxied account");
     const read = await readDirectQuota({ accountDir: dir, route: acc.egress, base: "https://quota.invalid" });
     expect(connects).toContain("quota.invalid:443");
-    expect(read).toEqual({ kind: "error", message: `proxy 127.0.0.1:${proxyPort} failed; quota was not read.` });
+    expect(read).toEqual({ kind: "proxy_down", message: `proxy 127.0.0.1:${proxyPort} failed; quota was not read.` });
   });
 
   it("fails closed when the proxy is down: no direct request, no agy run, no credentials in the error", async () => {
@@ -277,7 +277,7 @@ describe("direct quota API", () => {
     expect(agyRuns).toBe(0);
     expect(outcome).toEqual({
       ok: false,
-      failure: { status: "error", message: `proxy 127.0.0.1:${deadPort} failed; quota was not read.` },
+      failure: { status: "proxy_down", message: `proxy 127.0.0.1:${deadPort} failed; quota was not read.` },
     });
   });
 });

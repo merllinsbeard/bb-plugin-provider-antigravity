@@ -33,6 +33,13 @@ if [ "$1" = "-p" ] && [ "$(cat "$state/fake-print" 2>/dev/null)" = "verify" ]; t
   echo 'error: Eligibility check failed: Your current account is not eligible for Antigravity. Verify your account to continue.' >&2
   exit 1
 fi
+# A Russia-region Google account (frank, 02.12.2026): print mode refuses every run on
+# location while ACP serves it in full.
+if [ "$1" = "-p" ] && [ "$(cat "$state/fake-print" 2>/dev/null)" = "location" ]; then
+  echo '{"status":"ERROR","response":"","error":"Eligibility check failed: Your current account is not eligible for Antigravity, because it is not currently available in your location."}'
+  echo 'error: Eligibility check failed: Your current account is not eligible for Antigravity, because it is not currently available in your location.' >&2
+  exit 1
+fi
 # A print-mode prompt (not the /usage probe): an account whose fake-print says
 # "quota" refuses it the way agy 1.5 does (exit 3, JSON error, "Resets in").
 # "throttle" is a short rate limit: RESOURCE_EXHAUSTED with no reset.

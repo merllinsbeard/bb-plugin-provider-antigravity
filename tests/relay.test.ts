@@ -521,7 +521,7 @@ describe("agy-pool ACP relay failover", () => {
 
       const r = startRelay("thr_verify_load_fails");
       expect(await ask(r, await openSession(r), "Hi")).toBe(
-        'ERROR:agy-pool: account "alt" needs Google account verification and is disabled until `agy-pool enable alt`; moving the session to "default" failed at session/load: conversation store is locked',
+        'ERROR:agy-pool: account "alt" needs Google account verification (403 VALIDATION_REQUIRED) and is disabled until `agy-pool enable alt`; moving the session to "default" failed at session/load: conversation store is locked',
       );
     });
 

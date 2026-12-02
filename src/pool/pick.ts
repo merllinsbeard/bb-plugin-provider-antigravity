@@ -1,12 +1,19 @@
-import type { ProviderQuota, ProviderQuotaBucket, ProviderQuotaGroup } from "../usage/types.ts";
+import type { ProbeOutcome, ProviderQuota, ProviderQuotaBucket, ProviderQuotaGroup } from "../usage/types.ts";
 import type { AccountName } from "./account.ts";
 import { bucketFamily, type ModelFamily } from "./family.ts";
 
 /**
- * What the pool knows of an account's quota: a live reading, `unprobed` when it did not ask (a lone enabled
- * account), or `failed` when it asked and got no reading (proxy down, timeout, a refused sign-in).
+ * What the pool knows of an account's quota: a live reading; `failed` when the probe showed that agy cannot serve
+ * the account either (its sign-in expired, its proxy is down); `unknown` when the pool did not ask (a lone enabled
+ * account) or could not read the quota for another reason. agy -p fails on location for an account that serves
+ * ACP in full, so an unreadable quota alone says nothing about the account.
  */
-export type CandidateQuota = ProviderQuota | "unprobed" | "failed";
+export type CandidateQuota = ProviderQuota | "unknown" | "failed";
+
+export function candidateQuota(outcome: ProbeOutcome): CandidateQuota {
+  if (outcome.ok) return outcome.quota;
+  return outcome.failure.status === "expired" || outcome.failure.status === "proxy_down" ? "failed" : "unknown";
+}
 
 export type Candidate = {
   readonly name: AccountName;

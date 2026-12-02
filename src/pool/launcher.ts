@@ -1,4 +1,3 @@
-import type { ProviderQuota } from "../usage/types.ts";
 import {
   DEFAULT_ACCOUNT,
   type AccountName,
@@ -13,7 +12,7 @@ import {
 import { liveThreadCounts, readBindings, writeBindings } from "./bindings.ts";
 import { exhaustedUntil, isMarkStale, type Exhausted, type ExhaustionEntry } from "./exhaustion.ts";
 import { familyLabel, type ModelFamily } from "./family.ts";
-import { pickAccount, type Candidate } from "./pick.ts";
+import { pickAccount, type Candidate, type CandidateQuota } from "./pick.ts";
 
 export type LaunchRequest = {
   readonly threadId: string | null;
@@ -39,8 +38,7 @@ export type LaunchRequest = {
 
 export type ResolvePorts = {
   readonly paths: PoolPaths;
-  /** Live quota of one account, or null when the probe got no reading. */
-  readonly readQuota: (account: Account) => Promise<ProviderQuota | null>;
+  readonly readQuota: (account: Account) => Promise<CandidateQuota>;
   readonly isAlive?: (threadId: string, pid: number) => boolean;
   readonly now?: () => Date;
   /** Account and family pairs agy refused for quota, with the time each is usable again (`exhaustion.ts`). */
@@ -116,7 +114,7 @@ export async function resolveAccount(ports: ResolvePorts, request: LaunchRequest
   const live = liveThreadCounts(others, ports.isAlive);
   const candidate = async (account: UsableAccount, probe: boolean): Promise<Candidate> => ({
     name: account.name,
-    quota: probe ? ((await ports.readQuota(account)) ?? "failed") : "unprobed",
+    quota: probe ? await ports.readQuota(account) : "unknown",
     liveThreads: live.get(account.name) ?? 0,
   });
   const candidates = await Promise.all(authenticated.map((account) => candidate(account, authenticated.length > 1)));

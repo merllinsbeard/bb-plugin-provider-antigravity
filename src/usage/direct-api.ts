@@ -19,6 +19,7 @@ import type { ProviderQuota, Tier } from "./types.ts";
 export type DirectRead =
   | { readonly kind: "read"; readonly quota: ProviderQuota; readonly tier: Tier | null }
   | { readonly kind: "error"; readonly message: string }
+  | { readonly kind: "proxy_down"; readonly message: string }
   /** 403 VALIDATION_REQUIRED: agy would hit the same wall, so the read is final. */
   | { readonly kind: "verification_required" }
   | { readonly kind: "fallback" };
@@ -118,7 +119,7 @@ function parseTier(exchange: Exchange): Tier | null {
 
 function classifyQuota(exchange: Exchange, route: Route, tier: Tier | null): DirectRead {
   if (exchange.kind === "proxy-down" && route.kind === "proxy")
-    return { kind: "error", message: `proxy ${route.endpoint} failed; quota was not read.` };
+    return { kind: "proxy_down", message: `proxy ${route.endpoint} failed; quota was not read.` };
   if (exchange.kind !== "response") return { kind: "fallback" };
   if (exchange.status === 403 && exchange.body.includes("UNSUPPORTED_LOCATION"))
     return {

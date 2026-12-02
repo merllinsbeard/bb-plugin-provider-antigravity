@@ -24,6 +24,7 @@ function failureUsage(failure: ProbeFailure): Extract<ProviderUsageResult, { sup
       return error("Google asks to verify this account. Verify it in a browser, then run agy-pool enable <name>.");
     case "disabled":
       return error("This account is disabled. Run agy-pool enable <name> to measure it again.");
+    case "proxy_down":
     case "error":
       return error(failure.message);
   }

@@ -17,7 +17,7 @@ import {
 } from "../src/pool/account.ts";
 import { clearExhausted, isMarkStale } from "../src/pool/exhaustion.ts";
 import { modelFamily } from "../src/pool/family.ts";
-import { pickAccount } from "../src/pool/pick.ts";
+import { candidateQuota, pickAccount } from "../src/pool/pick.ts";
 import type { ProviderQuota } from "../src/usage/types.ts";
 
 const launcher = fileURLToPath(new URL("../bin/agy-pool", import.meta.url));
@@ -160,7 +160,23 @@ describe("pickAccount", () => {
         { name: name("alt"), quota: "failed", liveThreads: 0 },
       ]),
     ).toEqual({ ok: true, account: "alt" });
-    expect(pickAccount([{ name: name("default"), quota: "unprobed", liveThreads: 3 }])).toEqual({ ok: true, account: "default" });
+    expect(pickAccount([{ name: name("default"), quota: "unknown", liveThreads: 3 }])).toEqual({ ok: true, account: "default" });
+  });
+
+  it("counts a probe as failed only when agy could not serve the account either", () => {
+    const failed = (failure: Parameters<typeof candidateQuota>[0] & { ok: false }) => candidateQuota(failure);
+    expect(failed({ ok: false, failure: { status: "expired" } })).toBe("failed");
+    expect(failed({ ok: false, failure: { status: "proxy_down", message: "proxy 127.0.0.1:9 failed; quota was not read." } })).toBe("failed");
+    expect(failed({ ok: false, failure: { status: "error", message: "agy /usage exited with code 1: agy reported status ERROR" } })).toBe("unknown");
+    expect(failed({ ok: false, failure: { status: "error", message: "agy did not answer /usage within 20 s." } })).toBe("unknown");
+  });
+
+  it("gives a thread to an account of unknown quota once every readable account is out", () => {
+    const pick = pickAccount([
+      { name: name("default"), quota: quota({ gemini5h: 0, geminiWeekly: 0.5 }), liveThreads: 0 },
+      { name: name("frank"), quota: "unknown", liveThreads: 2 },
+    ]);
+    expect(pick).toEqual({ ok: true, account: "frank" });
   });
 
   it("fails with the nearest reset when every account is exhausted", () => {
@@ -366,7 +382,7 @@ describe("agy-pool launcher", () => {
   const accountDir = (account: string) => path.join(home, ".local", "share", "agy-accounts", account);
   const bindings = () => JSON.parse(readFileSync(path.join(home, ".local", "state", "agy-pool", "bindings.json"), "utf8"));
 
-  function account(dir: string, opts: { usage?: Fractions; signedIn?: boolean; label?: string; proxy?: string; print?: "quota" | "throttle" | "verify" }) {
+  function account(dir: string, opts: { usage?: Fractions; signedIn?: boolean; label?: string; proxy?: string; print?: "quota" | "throttle" | "verify" | "location" }) {
     mkdirSync(dir, { recursive: true });
     if (opts.print) writeFileSync(path.join(dir, "fake-print"), opts.print);
     if (opts.proxy !== undefined) writeFileSync(path.join(dir, "agy-pool-proxy"), `${opts.proxy}\n`, { mode: 0o600 });
@@ -734,6 +750,15 @@ describe("agy-pool launcher", () => {
       await launch({}, ["list"]);
       expect(usageCalls()).toHaveLength(2);
       expect(accountOf((await launch({ BB_THREAD_ID: "thr_locked" })).stdout)).toBe("default");
+    });
+
+    it("still starts a thread on an account only print mode refuses, when the readable accounts are out", async () => {
+      account(stateDir(), { usage: { gemini5h: 0, geminiWeekly: 0.5 } });
+      account(accountDir("frank"), { usage: { gemini5h: 1, geminiWeekly: 1 }, label: "frank", print: "location" });
+      const run = await launch({ BB_THREAD_ID: "thr_frank" });
+      expect(run.code).toBe(0);
+      expect(accountOf(run.stdout)).toBe("frank");
+      expect(existsSync(path.join(accountDir("frank"), "agy-pool-disabled"))).toBe(false);
     });
 
     it("runs a print prompt again elsewhere when its account needs verification, without marking quota", async () => {
