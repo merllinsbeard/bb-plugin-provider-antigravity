@@ -12,7 +12,7 @@ let home: string;
 let log: string;
 let call: <M extends typeof listAccountsMethod | typeof readAccountUsageMethod>(
   method: M,
-  input: M extends typeof readAccountUsageMethod ? { account: string } : Record<string, never>,
+  input: M extends typeof readAccountUsageMethod ? { account: string; refresh?: boolean } : Record<string, never>,
 ) => Promise<any>;
 
 const usageCalls = () =>
@@ -101,6 +101,31 @@ describe("pool host entry", () => {
     expect(read.usage.status).toBe("error");
     expect(read.usage.message).toMatch(/^acc4: agy-pool: /);
     expect(usageCalls()).toEqual([]);
+  });
+
+  it("reports a disabled account with its reason without running agy", async () => {
+    addAccount("acc3", { email: "three@example.com", gemini5hRemaining: 0.9 });
+    writeFileSync(path.join(home, ".local", "share", "agy-accounts", "acc3", "agy-pool-disabled"), "verification required\n");
+    expect(await call(readAccountUsageMethod, { account: "acc3" })).toEqual({
+      found: true,
+      usage: {
+        status: "error",
+        plan: null,
+        accountEmail: "three@example.com",
+        planLabel: null,
+        message: "acc3 is disabled (verification required). Run agy-pool enable acc3 to measure it again.",
+      },
+    });
+    expect(usageCalls()).toEqual([]);
+  });
+
+  it("measures an account once within the cache window and again when asked to refresh", async () => {
+    addAccount("acc2", { email: "two@example.com", gemini5hRemaining: 0.9 });
+    await call(readAccountUsageMethod, { account: "acc2" });
+    expect((await call(readAccountUsageMethod, { account: "acc2" })).usage.status).toBe("ok");
+    expect(usageCalls()).toHaveLength(1);
+    await call(readAccountUsageMethod, { account: "acc2", refresh: true });
+    expect(usageCalls()).toHaveLength(2);
   });
 
   it("reports an account that is no longer in the pool as not found", async () => {

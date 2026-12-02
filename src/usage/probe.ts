@@ -5,6 +5,7 @@ import {
   experimental_hostToolchain,
   experimental_spawnHostProcess,
 } from "@get-bb/plugin-sdk/process";
+import { isVerificationError } from "../pool/exhaustion.ts";
 import type { DirectRead } from "./direct-api.ts";
 import { parseUsageJson, type ParseFailure } from "./print-reader.ts";
 import type { Command } from "../pool/account.ts";
@@ -151,7 +152,8 @@ export async function probeQuota(ports: ProbePorts): Promise<ProbeOutcome> {
   if (binary === null) return { ok: false, failure: { status: "not_installed" } };
   if (!ports.hasAuthToken()) return { ok: false, failure: { status: "unauthenticated" } };
   const direct = await ports.readDirect();
-  if (direct.kind === "error") return { ok: false, failure: { status: "error", message: direct.message } };
+  if (direct.kind === "error" || direct.kind === "proxy_down") return { ok: false, failure: { status: direct.kind, message: direct.message } };
+  if (direct.kind === "verification_required") return { ok: false, failure: { status: "verification_required" } };
   if (direct.kind === "read")
     return {
       ok: true,
@@ -160,6 +162,8 @@ export async function probeQuota(ports: ProbePorts): Promise<ProbeOutcome> {
     };
   const run = await ports.runPrint(binary);
   if (run.kind !== "exited") return { ok: false, failure: runFailure(run) };
+  if (run.code !== 0 && isVerificationError(`${run.stdout}\n${run.stderr}`))
+    return { ok: false, failure: { status: "verification_required" } };
   const parsed = parseUsageJson(run.stdout);
   if (run.code !== 0) {
     const detail = parsed.ok ? "" : parsed.failure.kind === "provider-error" ? parsed.failure.message : lastLine(run.stderr);

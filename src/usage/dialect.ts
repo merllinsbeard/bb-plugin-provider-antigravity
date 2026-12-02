@@ -2,7 +2,7 @@ import type { AcpDialect } from "@get-bb/plugin-sdk/provider-bridge/acp";
 import type { ProviderUsageResult } from "@get-bb/plugin-sdk/provider-bridge";
 import { isAuthenticated, type Account } from "../pool/account.ts";
 import { withSingleFlight } from "./probe.ts";
-import type { ProbeOutcome } from "./types.ts";
+import type { ProbeFailure, ProbeOutcome } from "./types.ts";
 import { accountWindows } from "./windows.ts";
 
 type AcpMaintenanceDialect = NonNullable<AcpDialect["maintenance"]>;
@@ -13,17 +13,25 @@ export type PoolUsagePorts = {
   readonly probe: (account: Account) => Promise<ProbeOutcome>;
 };
 
-function toUsageResult(outcome: ProbeOutcome): ProviderUsageResult {
-  if (!outcome.ok) {
-    const { failure } = outcome;
-    return {
-      supported: true,
-      usage:
-        failure.status === "error"
-          ? { status: "error", message: failure.message, accountEmail: null, planLabel: null }
-          : { status: failure.status },
-    };
+function failureUsage(failure: ProbeFailure): Extract<ProviderUsageResult, { supported: true }>["usage"] {
+  const error = (message: string) => ({ status: "error" as const, message, accountEmail: null, planLabel: null });
+  switch (failure.status) {
+    case "not_installed":
+    case "unauthenticated":
+    case "expired":
+      return { status: failure.status };
+    case "verification_required":
+      return error("Google asks to verify this account. Verify it in a browser, then run agy-pool enable <name>.");
+    case "disabled":
+      return error("This account is disabled. Run agy-pool enable <name> to measure it again.");
+    case "proxy_down":
+    case "error":
+      return error(failure.message);
   }
+}
+
+function toUsageResult(outcome: ProbeOutcome): ProviderUsageResult {
+  if (!outcome.ok) return { supported: true, usage: failureUsage(outcome.failure) };
   const { reading } = outcome;
   return {
     supported: true,

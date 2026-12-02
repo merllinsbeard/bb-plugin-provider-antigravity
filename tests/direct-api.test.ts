@@ -222,6 +222,24 @@ describe("direct quota API", () => {
     expect(JSON.stringify(outcome)).not.toContain(PROXY_PASSWORD);
   });
 
+  it("reports Google's verification wall at once instead of running agy into it", async () => {
+    // The body of retrieveUserQuotaSummary for an account Google wants verified, from agy's log on 02.12.2026.
+    replies["/v1internal:retrieveUserQuotaSummary"] = {
+      status: 403,
+      body: JSON.stringify({
+        error: {
+          code: 403,
+          message: "Verify your account to continue.",
+          status: "PERMISSION_DENIED",
+          details: [{ "@type": "type.googleapis.com/google.rpc.ErrorInfo", reason: "VALIDATION_REQUIRED", domain: "cloudcode-pa.googleapis.com" }],
+        },
+      }),
+    };
+    const { outcome, agyRuns } = await probe(accountDir());
+    expect(agyRuns).toBe(0);
+    expect(outcome).toEqual({ ok: false, failure: { status: "verification_required" } });
+  });
+
   it("sends both requests through the account's proxy, even when NO_PROXY would exempt the target", async () => {
     vi.stubEnv("NO_PROXY", "*");
     vi.stubEnv("no_proxy", "*");
@@ -247,7 +265,7 @@ describe("direct quota API", () => {
     if (acc.egress.kind !== "proxy") throw new Error("expected a proxied account");
     const read = await readDirectQuota({ accountDir: dir, route: acc.egress, base: "https://quota.invalid" });
     expect(connects).toContain("quota.invalid:443");
-    expect(read).toEqual({ kind: "error", message: `proxy 127.0.0.1:${proxyPort} failed; quota was not read.` });
+    expect(read).toEqual({ kind: "proxy_down", message: `proxy 127.0.0.1:${proxyPort} failed; quota was not read.` });
   });
 
   it("fails closed when the proxy is down: no direct request, no agy run, no credentials in the error", async () => {
@@ -259,7 +277,7 @@ describe("direct quota API", () => {
     expect(agyRuns).toBe(0);
     expect(outcome).toEqual({
       ok: false,
-      failure: { status: "error", message: `proxy 127.0.0.1:${deadPort} failed; quota was not read.` },
+      failure: { status: "proxy_down", message: `proxy 127.0.0.1:${deadPort} failed; quota was not read.` },
     });
   });
 });

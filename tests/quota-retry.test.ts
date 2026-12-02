@@ -275,6 +275,14 @@ describe("classifyFailure", () => {
       kind: "transient",
       label: "account failover did not finish",
     });
+    expect(
+      classifyFailure(
+        'agy-pool: account "acc3" needs Google account verification (403 VALIDATION_REQUIRED); it is disabled until you verify it in a browser and run `agy-pool enable acc3`. The prompt could not move to another account.',
+      ),
+    ).toEqual({ kind: "non-retryable" });
+    expect(classifyFailure("agy-pool: every signed-in Antigravity account is disabled (default, acc2). Run `agy-pool enable <name>`.")).toEqual({
+      kind: "non-retryable",
+    });
     expect(classifyFailure("")).toEqual({ kind: "non-retryable" });
   });
 });

@@ -13,12 +13,13 @@ export const poolHostContract = defineRpcContract({
     experimental_description: "Names of the pool's accounts on this machine in display order. Reads folders only.",
   },
   [readAccountUsageMethod]: {
-    input: z.object({ account: z.string().min(1) }).strict(),
+    input: z.object({ account: z.string().min(1), refresh: z.boolean().optional() }).strict(),
     output: z.discriminatedUnion("found", [
       z.object({ found: z.literal(false) }),
       z.object({ found: z.literal(true), usage: usageSchema }),
     ]),
     experimental_retryable: true,
-    experimental_description: "Live quota of exactly one pool account, measured through that account's own route.",
+    experimental_description:
+      "Live quota of exactly one pool account, measured through that account's own route. Without refresh, a probe from the last 45 s (30 s for a failed one) is served from the account's cache; a disabled account is never measured.",
   },
 });

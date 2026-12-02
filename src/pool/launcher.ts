@@ -1,4 +1,3 @@
-import type { ProviderQuota } from "../usage/types.ts";
 import {
   DEFAULT_ACCOUNT,
   type AccountName,
@@ -13,7 +12,7 @@ import {
 import { liveThreadCounts, readBindings, writeBindings } from "./bindings.ts";
 import { exhaustedUntil, isMarkStale, type Exhausted, type ExhaustionEntry } from "./exhaustion.ts";
 import { familyLabel, type ModelFamily } from "./family.ts";
-import { pickAccount } from "./pick.ts";
+import { pickAccount, type Candidate, type CandidateQuota } from "./pick.ts";
 
 export type LaunchRequest = {
   readonly threadId: string | null;
@@ -39,7 +38,7 @@ export type LaunchRequest = {
 
 export type ResolvePorts = {
   readonly paths: PoolPaths;
-  readonly readQuota: (account: Account) => Promise<ProviderQuota | null>;
+  readonly readQuota: (account: Account) => Promise<CandidateQuota>;
   readonly isAlive?: (threadId: string, pid: number) => boolean;
   readonly now?: () => Date;
   /** Account and family pairs agy refused for quota, with the time each is usable again (`exhaustion.ts`). */
@@ -113,9 +112,9 @@ export async function resolveAccount(ports: ResolvePorts, request: LaunchRequest
   // The thread being placed is not load on the account it may leave.
   const others = new Map([...bindings].filter(([id]) => id !== threadId));
   const live = liveThreadCounts(others, ports.isAlive);
-  const candidate = async (account: UsableAccount, probe: boolean) => ({
+  const candidate = async (account: UsableAccount, probe: boolean): Promise<Candidate> => ({
     name: account.name,
-    quota: probe ? await ports.readQuota(account) : null,
+    quota: probe ? await ports.readQuota(account) : "unknown",
     liveThreads: live.get(account.name) ?? 0,
   });
   const candidates = await Promise.all(authenticated.map((account) => candidate(account, authenticated.length > 1)));
@@ -137,7 +136,7 @@ export async function resolveAccount(ports: ResolvePorts, request: LaunchRequest
   if (family !== null) {
     const marked = signedIn.filter((account) => !request.refused.includes(account.name) && markedUntil(account.name) !== undefined);
     const probed = await Promise.all(marked.map((account) => candidate(account, true)));
-    const stale = probed.filter(({ name, quota }) => quota !== null && isMarkStale(markedUntil(name)!, quota, family));
+    const stale = probed.filter(({ name, quota }) => typeof quota !== "string" && isMarkStale(markedUntil(name)!, quota, family));
     const recovered = pickAccount(stale, family, ports.now?.());
     if (recovered.ok) {
       ports.clearExhausted?.(stale.map(({ name }) => ({ account: name, family })));

@@ -1,10 +1,24 @@
-import type { ProviderQuota, ProviderQuotaBucket, ProviderQuotaGroup } from "../usage/types.ts";
+import type { ProbeOutcome, ProviderQuota, ProviderQuotaBucket, ProviderQuotaGroup } from "../usage/types.ts";
 import type { AccountName } from "./account.ts";
 import { bucketFamily, type ModelFamily } from "./family.ts";
 
+/**
+ * What the pool knows of an account's quota: a live reading; `failed` when the probe showed that agy cannot serve
+ * the account either (its sign-in expired, its proxy is down, Google locked it for verification); `unknown` when the pool did not ask (a lone enabled
+ * account) or could not read the quota for another reason. agy -p fails on location for an account that serves
+ * ACP in full, so an unreadable quota alone says nothing about the account.
+ */
+export type CandidateQuota = ProviderQuota | "unknown" | "failed";
+
+export function candidateQuota(outcome: ProbeOutcome): CandidateQuota {
+  if (outcome.ok) return outcome.quota;
+  const { status } = outcome.failure;
+  return status === "expired" || status === "proxy_down" || status === "verification_required" ? "failed" : "unknown";
+}
+
 export type Candidate = {
   readonly name: AccountName;
-  readonly quota: ProviderQuota | null;
+  readonly quota: CandidateQuota;
   readonly liveThreads: number;
 };
 
@@ -157,15 +171,21 @@ function compareKeys(a: readonly number[], b: readonly number[]): number {
 /**
  * Picks an account for `family` (or across all families when the model is not known yet).
  * Accounts with known room rank before unknown ones, by `rankKey`; fewer live threads break ties.
+ * An account whose probe failed is picked only when no account's quota could be read: it most
+ * likely fails the thread, while an account known to be out says when the pool has room again.
  */
 export function pickAccount(candidates: readonly Candidate[], family: ModelFamily | null = null, now: Date = new Date()): Pick {
   if (candidates.length === 0) return { ok: false, reason: "no-authenticated-account" };
-  const evaluated = candidates.map((candidate) => ({ ...candidate, room: accountRoom(candidate.quota, family) }));
-  const usable = evaluated.filter((candidate) => candidate.room === null || candidate.room.usable);
+  const evaluated = candidates.map((candidate) => ({
+    ...candidate,
+    room: typeof candidate.quota === "string" ? null : accountRoom(candidate.quota, family),
+  }));
+  const readable = evaluated.filter((candidate) => candidate.quota !== "failed");
+  const usable = (readable.length > 0 ? readable : evaluated).filter((candidate) => candidate.room === null || candidate.room.usable);
   if (usable.length === 0) {
     const resets = evaluated
       .flatMap((candidate) => {
-        const at = candidate.quota === null ? null : usableAgainAt(candidate.quota, family);
+        const at = typeof candidate.quota === "string" ? null : usableAgainAt(candidate.quota, family);
         return at === null ? [] : [{ account: candidate.name, at }];
       })
       .sort((a, b) => a.at.localeCompare(b.at));

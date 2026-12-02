@@ -80,6 +80,25 @@ describe("probeQuota", () => {
     }
   });
 
+  it("reports verification_required when agy's eligibility check asks to verify the account", async () => {
+    // agy 1.5.22 on 403 VALIDATION_REQUIRED, captured live on 02.12.2026.
+    const refusal = "Eligibility check failed: Your current account is not eligible for Antigravity. Verify your account to continue.";
+    const stdout = JSON.stringify({ conversation_id: "", status: "ERROR", response: "", error: refusal, finished_reason: "error" });
+    expect(await probeQuota(ports(exited(stdout, 1, `error: ${refusal}\n`)))).toEqual({ ok: false, failure: { status: "verification_required" } });
+  });
+
+  it("keeps a print-mode location refusal an ordinary error, since that account still serves ACP prompts", async () => {
+    const refusal = "Eligibility check failed: Your current account is not eligible for Antigravity, because it is not currently available in your location.";
+    const outcome = await probeQuota(ports(exited(JSON.stringify({ status: "ERROR", response: "", error: refusal }), 1, `error: ${refusal}\n`)));
+    expect(outcome).toEqual({ ok: false, failure: { status: "error", message: expect.stringContaining("exited with code 1") } });
+  });
+
+  it("takes the quota API's verification refusal as final without running agy", async () => {
+    const p = ports(exited(liveJson), { readDirect: vi.fn(async () => ({ kind: "verification_required" as const })) });
+    expect(await probeQuota(p)).toEqual({ ok: false, failure: { status: "verification_required" } });
+    expect(p.runPrint).not.toHaveBeenCalled();
+  });
+
   it("explains a print mode that did not expand /usage without suggesting a PTY", async () => {
     const outcome = await probeQuota(ports(exited(JSON.stringify({ status: "SUCCESS", response: "Sure" }))));
     expect(outcome).toEqual({

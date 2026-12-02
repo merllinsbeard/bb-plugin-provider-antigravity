@@ -17,6 +17,31 @@ export function isQuotaError(text: string): boolean {
   return /quota reached|RESOURCE_EXHAUSTED/i.test(text);
 }
 
+// When Google answers 403 VALIDATION_REQUIRED, agy streams "\n⚠ Verification Required\n"
+// the same way, and print mode exits with "Verify your account to continue.". The
+// account serves nothing until its owner verifies it in a browser.
+export const VERIFICATION_MESSAGE = /^\s*⚠\uFE0F?\s*Verification Required/i;
+
+/** Matches Google's verification wall in an API reply, a JSON-RPC error or agy's print-mode output. */
+export function isVerificationError(text: string): boolean {
+  return /VALIDATION_REQUIRED|Verify your account|Verification Required/i.test(text);
+}
+
+/** Why agy refused a prompt instead of answering it. */
+export type RefusalKind = "quota" | "verification";
+
+/** The refusal agy streams as an agent message in place of a reply, or null for ordinary output. */
+export function classifyRefusal(text: string): RefusalKind | null {
+  if (VERIFICATION_MESSAGE.test(text)) return "verification";
+  return QUOTA_MESSAGE.test(text) ? "quota" : null;
+}
+
+/** The refusal behind an error payload or a failed print run. Verification wins: it outlasts every quota window. */
+export function classifyRefusalError(text: string): RefusalKind | null {
+  if (isVerificationError(text)) return "verification";
+  return isQuotaError(text) ? "quota" : null;
+}
+
 const UNKNOWN_RESET_MS = 15 * 60 * 1000;
 
 export function quotaResetMs(text: string): number {

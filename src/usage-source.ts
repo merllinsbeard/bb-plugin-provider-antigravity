@@ -24,7 +24,8 @@ const locatorSchema = z.union([
 export function registerUsageSource(bb: BbPluginApi) {
   const poolHost = bb.hosts.experimental_client({ contract: poolHostContract });
   const knownAccounts = new Map<string, readonly string[]>();
-  const cache = new Map<string, UsageMeasurement>();
+  /** Each account's last answer from its host, ok or not, with when it was asked; `observedAt` stays the last success. */
+  const cache = new Map<string, { readonly measurement: UsageMeasurement; readonly checkedAt: number }>();
   const pending = new Map<string, { refresh: boolean; promise: Promise<UsageMeasurement> }>();
 
   const loadTotal = async (hostId: string, providerId: string, refresh: boolean): Promise<UsageMeasurement> => {
@@ -48,7 +49,8 @@ export function registerUsageSource(bb: BbPluginApi) {
     const [hostId, providerId, account] = locator;
     const machine = (await bb.sdk.hosts.list()).find((candidate) => candidate.id === hostId);
     if (!machine) throw new Error("Usage resource no longer exists.");
-    const previous = cache.get(resourceId);
+    const cached = cache.get(resourceId);
+    const previous = cached?.measurement;
     const unavailable = (message: string) =>
       usageMeasurementSchema.parse({
         accountKey: null,
@@ -59,16 +61,11 @@ export function registerUsageSource(bb: BbPluginApi) {
     const providers = await bb.sdk.providers.list({ hostId, capability: "usage" });
     if (!providers.some((provider) => provider.id === providerId && isAntigravity(provider)))
       throw new Error("Usage resource no longer exists.");
-    if (
-      !refresh &&
-      previous?.usage.status === "ok" &&
-      previous.observedAt !== null &&
-      Date.now() - previous.observedAt < CACHE_TTL_MS
-    )
-      return previous;
+    // A failing account is served from the cache too, so every view of the panel does not ask Google again.
+    if (!refresh && cached !== undefined && Date.now() - cached.checkedAt < CACHE_TTL_MS) return cached.measurement;
     let read;
     try {
-      read = await poolHost.call(readAccountUsageMethod, { account }, { hostId, timeoutMs: HOST_CALL_TIMEOUT_MS });
+      read = await poolHost.call(readAccountUsageMethod, { account, refresh }, { hostId, timeoutMs: HOST_CALL_TIMEOUT_MS });
     } catch {
       return unavailable("Usage could not be collected from this machine.");
     }
@@ -78,7 +75,7 @@ export function registerUsageSource(bb: BbPluginApi) {
       observedAt: read.usage.status === "ok" ? Date.now() : (previous?.observedAt ?? null),
       usage: read.usage,
     });
-    cache.set(resourceId, value);
+    cache.set(resourceId, { measurement: value, checkedAt: Date.now() });
     return value;
   };
 

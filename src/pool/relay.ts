@@ -8,7 +8,10 @@
 // prompt whose family is already known to be out on this account moves before
 // it is sent. When no account can take a refused prompt, the relay answers it
 // with a JSON-RPC error carrying the pool's reason, so bb fails the turn instead
-// of recording agy's refusal as a reply. A thread starts before its model is
+// of recording agy's refusal as a reply. "⚠ Verification Required" (Google's 403
+// VALIDATION_REQUIRED) is a refusal too: the relay disables that account, which
+// serves nothing until its owner verifies it, and moves the prompt the same way,
+// without a quota mark. A thread starts before its model is
 // known, so right before the first prompt of a brand-new session the relay asks
 // the pool again for that model's family and, when another account suits it
 // better, moves the still-empty session there; after that the thread stays put.
@@ -21,9 +24,17 @@ import type { Readable, Writable } from "node:stream";
 import { fileURLToPath } from "node:url";
 
 type RelayChild = ChildProcessByStdio<Writable, Readable, null>;
-import { parseAccountName, poolPaths, type AccountName } from "./account.ts";
+import { disableForVerification, listAccounts, parseAccountName, poolPaths, type AccountName } from "./account.ts";
 import { fitAvailableCommandsLine } from "./commands.ts";
-import { QUOTA_MESSAGE, exhaustedUntil, exhaustionFile, isQuotaError, quotaResetMs, readExhausted } from "./exhaustion.ts";
+import {
+  classifyRefusal,
+  classifyRefusalError,
+  exhaustedUntil,
+  exhaustionFile,
+  quotaResetMs,
+  readExhausted,
+  type RefusalKind,
+} from "./exhaustion.ts";
 import { familyLabel, modelFamily, type ModelFamily } from "./family.ts";
 
 type Message = {
@@ -45,6 +56,7 @@ type Launch = {
 type Resolution = { readonly ok: true; readonly launch: Launch } | { readonly ok: false; readonly message: string };
 
 type Refusal = {
+  readonly kind: RefusalKind;
   text: string;
   readonly lines: string[];
 };
@@ -56,7 +68,7 @@ type Prompt = {
   readonly family: ModelFamily | null;
   /** agy already streamed output or tool calls for this turn. */
   produced: boolean;
-  /** agy's quota refusal and every line after it, held back from bb. */
+  /** agy's refusal and every line after it, held back from bb. */
   refusal: Refusal | null;
   /** Number of account swaps already performed for this prompt. */
   swaps: number;
@@ -65,7 +77,7 @@ type Prompt = {
 };
 
 const CONTINUE_PROMPT =
-  "The previous reply was cut off by an account quota limit and the session moved to another account. Continue the task from where it stopped.";
+  "The previous reply was cut off by an account limit and the session moved to another account. Continue the task from where it stopped.";
 const OUTPUT_UPDATES = new Set(["agent_message_chunk", "agent_thought_chunk", "tool_call", "tool_call_update", "plan"]);
 const MAX_SWAPS = 10;
 
@@ -76,6 +88,15 @@ const marksFile = exhaustionFile(paths.bindingsFile);
 const passArgs = process.argv.slice(2);
 
 const idKey = (id: Message["id"]) => JSON.stringify(id ?? null);
+
+/** Takes an account Google refused with 403 VALIDATION_REQUIRED out of picking until its owner verifies it. */
+function disableLocked(name: AccountName): void {
+  const account = listAccounts(paths).find((candidate) => candidate.name === name);
+  if (account !== undefined) disableForVerification(account);
+}
+
+const verificationNeeded = (name: AccountName | null) =>
+  `agy-pool: account "${name}" needs Google account verification (403 VALIDATION_REQUIRED); it is disabled until you verify it in a browser and run \`agy-pool enable ${name}\`.`;
 
 function parse(line: string): Message | null {
   try {
@@ -319,8 +340,9 @@ class Relay {
         if (prompt.refusal) return void this.swap(prompt, line);
         if (message.error !== undefined) {
           const errorText = JSON.stringify(message.error);
-          if (isQuotaError(errorText)) {
-            prompt.refusal = { text: errorText, lines: [] };
+          const kind = classifyRefusalError(errorText);
+          if (kind !== null) {
+            prompt.refusal = { kind, text: errorText, lines: [] };
             return void this.swap(prompt, line);
           }
         }
@@ -339,8 +361,9 @@ class Relay {
           if (update.sessionUpdate === "agent_message_chunk") prompt.refusal.text += text;
           return;
         }
-        if (update.sessionUpdate === "agent_message_chunk" && QUOTA_MESSAGE.test(text)) {
-          prompt.refusal = { text, lines: [line] };
+        const kind = update.sessionUpdate === "agent_message_chunk" ? classifyRefusal(text) : null;
+        if (kind !== null) {
+          prompt.refusal = { kind, text, lines: [line] };
           return;
         }
         if (OUTPUT_UPDATES.has(update.sessionUpdate ?? "")) prompt.produced = true;
@@ -386,7 +409,12 @@ class Relay {
     const fail = (code: number, message: string) => out(JSON.stringify({ jsonrpc: "2.0", id: prompt.message.id, error: { code, message } }));
     // The account that refused; `attach` below replaces `this.account` with the one the swap moves to.
     const from = this.account;
+    const locked = prompt.refusal?.kind === "verification";
+    if (locked && from !== null) disableLocked(from);
     const outOf = prompt.family === null ? "quota" : `${familyLabel(prompt.family)} quota`;
+    const refusedFor = locked
+      ? `needs Google account verification (403 VALIDATION_REQUIRED) and is disabled until \`agy-pool enable ${from}\``
+      : `is out of ${outOf}`;
     // Set once agy runs on the target account; from then on the prompt can no longer go to the agy that had the session.
     let moved = false;
     // `reason` says why the prompt could not move: the pool's answer, or the error the new account gave.
@@ -395,6 +423,8 @@ class Relay {
       if (!alive) fail(-32603, "agy exited during account swap");
       // agy refused the prompt for quota and no account can take it, or the target could not open the session:
       // fail the turn rather than pass a refusal off as a reply or send the prompt to an agy without the session.
+      // A failed move already names the locked account (`moveFailed`); otherwise lead with it, then the pool's reason.
+      else if (locked) fail(-32000, moved && reason !== undefined ? reason : `${verificationNeeded(from)} ${reason ?? "The prompt could not move to another account."}`);
       else if (response !== null || moved)
         fail(-32000, reason ?? `agy-pool: account "${from}" is out of ${outOf} and the prompt could not move to another account.`);
       // The prompt has not been sent yet; agy itself decides whether the account still serves it.
@@ -405,8 +435,9 @@ class Relay {
     try {
       if (prompt.swaps >= MAX_SWAPS) return giveUp();
       const refusedBy = this.account !== null && prompt.refusal !== null ? [this.account, ...prompt.refusedBy] : prompt.refusedBy;
-      const exhaust =
-        refusedBy.length > 0 ? { accounts: refusedBy, resetMs: prompt.refusal === null ? 0 : quotaResetMs(prompt.refusal.text) } : undefined;
+      // Only a quota refusal marks the account; a locked one is disabled above.
+      const resetMs = prompt.refusal?.kind === "quota" ? quotaResetMs(prompt.refusal.text) : 0;
+      const exhaust = refusedBy.length > 0 ? { accounts: refusedBy, resetMs } : undefined;
       const resolved = this.initialize === null ? null : resolveLaunch(prompt.family, exhaust, { rebalance });
       if (resolved === null) return giveUp();
       if (!resolved.ok) return giveUp(resolved.message);
@@ -416,7 +447,7 @@ class Relay {
       process.stderr.write(
         rebalance
           ? `agy-pool: account "${next.account}" suits ${scope} better than "${this.account}"; moving the new session before its first prompt.\n`
-          : `agy-pool: account "${this.account}" is out of ${scope}; moving to "${next.account}".\n`,
+          : `agy-pool: account "${this.account}" ${locked ? "needs Google account verification" : `is out of ${scope}`}; moving to "${next.account}".\n`,
       );
       const previous = this.child;
       this.attach(next);
@@ -443,7 +474,7 @@ class Relay {
       stop(previous);
       const moveFailed = (step: string, error: unknown) => {
         const detail = (error as { message?: unknown }).message;
-        return `agy-pool: account "${from}" is out of ${outOf}; moving the session to "${next.account}" failed at ${step}: ${typeof detail === "string" ? detail : JSON.stringify(error)}`;
+        return `agy-pool: account "${from}" ${refusedFor}; moving the session to "${next.account}" failed at ${step}: ${typeof detail === "string" ? detail : JSON.stringify(error)}`;
       };
       const failure = await this.reopen();
       if (failure) return giveUp(moveFailed(failure.step, failure.error));
@@ -525,8 +556,9 @@ function finish(stdout: string, code: number): void {
  * A non-ACP call such as `agy -p`. It starts on the account with the most room
  * for the model's family and records no thread binding. In print mode, a run
  * agy refuses for quota marks that account until the reset agy named and runs
- * again on the next one; when no account is left, the last refusal and the
- * pool's reason (nearest reset) reach the caller.
+ * again on the next one; a run refused for verification disables its account
+ * and runs again the same way. When no account is left, the last refusal and
+ * the pool's reason (nearest reset) reach the caller.
  */
 async function runOnce(): Promise<void> {
   for (const signal of ["SIGTERM", "SIGINT", "SIGHUP"] as const)
@@ -552,16 +584,23 @@ async function runOnce(): Promise<void> {
     }
     const result = await attempt(launch);
     const text = `${result.stdout}\n${result.stderr}`;
+    const refusal = result.code === 0 ? null : classifyRefusalError(text);
+    // A locked account is locked for every caller, a pinned one included.
+    if (refusal === "verification" && launch.account !== null) disableLocked(launch.account);
     // An account forced with AGY_POOL_ACCOUNT is the caller's choice: its refusal goes back as is.
     const movable = launch.account !== null && !process.env.AGY_POOL_ACCOUNT && refused.length < MAX_SWAPS;
-    if (result.code !== 0 && isQuotaError(text) && movable) {
+    if (refusal !== null && movable) {
       refused.unshift(launch.account!);
-      // Only a refusal with agy's "Resets in" marks the account for every run and thread;
+      // Only a quota refusal with agy's "Resets in" marks the account for every run and thread;
       // a short throttle (RESOURCE_EXHAUSTED without a reset) just moves this run.
-      exhaust = { accounts: refused, resetMs: /Resets in/i.test(text) ? quotaResetMs(text) : 0 };
+      exhaust = { accounts: refused, resetMs: refusal === "quota" && /Resets in/i.test(text) ? quotaResetMs(text) : 0 };
       last = result;
       const label = family === null ? "" : `${familyLabel(family)} `;
-      process.stderr.write(`agy-pool: account "${launch.account}" is out of ${label}quota; running again on another account.\n`);
+      process.stderr.write(
+        refusal === "verification"
+          ? `${verificationNeeded(launch.account)} Running again on another account.\n`
+          : `agy-pool: account "${launch.account}" is out of ${label}quota; running again on another account.\n`,
+      );
       continue;
     }
     return finish(result.stdout, result.code);

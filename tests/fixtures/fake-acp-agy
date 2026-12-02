@@ -110,6 +110,20 @@ rl.on("line", (line) => {
         },
       });
       send({ jsonrpc: "2.0", id: msg.id, result: { stopReason: "end_turn" } });
+    } else if (mode === "verify") {
+      // agy's whole answer when Google returns 403 VALIDATION_REQUIRED, captured live on 02.12.2026.
+      send({
+        jsonrpc: "2.0",
+        method: "session/update",
+        params: { sessionId: sid, update: { sessionUpdate: "agent_message_chunk", content: { type: "text", text: "\n⚠ Verification Required\n" } } },
+      });
+      send({ jsonrpc: "2.0", id: msg.id, result: { stopReason: "end_turn" } });
+    } else if (mode === "rpc-verify-error") {
+      send({
+        jsonrpc: "2.0",
+        id: msg.id,
+        error: { code: -32603, message: "transport error (PermissionDenied, HTTP 403): Verify your account to continue.: PERMISSION_DENIED (code 403)" },
+      });
     } else if (mode === "rpc-quota-error") {
       send({
         jsonrpc: "2.0",
