@@ -258,7 +258,7 @@ describe("agy-pool ACP relay failover", () => {
       .filter((m) => m.method === "session/update" && m.params?.update?.sessionUpdate === "agent_message_chunk")
       .map((m) => m.params.update.content.text);
     expect(chunks).toHaveLength(1);
-    expect(chunks[0]).toContain("ANSWER(default):The previous reply was cut off by an account quota limit");
+    expect(chunks[0]).toContain("ANSWER(default):The previous reply was cut off by an account limit");
   });
 
   it("swaps on JSON-RPC quota error responses too", async () => {
