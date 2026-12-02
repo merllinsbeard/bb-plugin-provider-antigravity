@@ -5,6 +5,7 @@ import { experimental_spawnHostProcess } from "@get-bb/plugin-sdk/process";
 import { z } from "zod";
 import { AGY_TOKEN_FILE } from "../identity.ts";
 import type { Route } from "../pool/egress.ts";
+import { isVerificationError } from "../pool/exhaustion.ts";
 import { parseQuotaGroups } from "./print-reader.ts";
 import type { ProviderQuota, Tier } from "./types.ts";
 
@@ -18,6 +19,8 @@ import type { ProviderQuota, Tier } from "./types.ts";
 export type DirectRead =
   | { readonly kind: "read"; readonly quota: ProviderQuota; readonly tier: Tier | null }
   | { readonly kind: "error"; readonly message: string }
+  /** 403 VALIDATION_REQUIRED: agy would hit the same wall, so the read is final. */
+  | { readonly kind: "verification_required" }
   | { readonly kind: "fallback" };
 
 type Exchange =
@@ -124,6 +127,7 @@ function classifyQuota(exchange: Exchange, route: Route, tier: Tier | null): Dir
     };
   if (exchange.status === 403 && exchange.body.includes("SUBSCRIPTION_REQUIRED"))
     return { kind: "error", message: "Subscription or billing required on this account (403)." };
+  if (exchange.status === 403 && isVerificationError(exchange.body)) return { kind: "verification_required" };
   if (exchange.status !== 200) return { kind: "fallback" };
   const quota = parseQuotaReply(exchange.body);
   return quota === null ? { kind: "fallback" } : { kind: "read", quota, tier };

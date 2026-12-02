@@ -21,6 +21,16 @@ function failure(account: Account, outcome: Extract<ProbeOutcome, { ok: false }>
       return { status: "error", ...fields, message: `${account.name} is not signed in. ${login}` };
     case "expired":
       return { status: "error", ...fields, message: `${account.name}: the sign-in expired. ${login}` };
+    case "verification_required":
+      return {
+        status: "error",
+        ...fields,
+        message: `${account.name}: Google asks to verify this account. Verify it in a browser, then run agy-pool enable ${account.name}.`,
+      };
+    case "disabled": {
+      const reason = account.disabledReason === null ? "" : ` (${account.disabledReason})`;
+      return { status: "error", ...fields, message: `${account.name} is disabled${reason}. Run agy-pool enable ${account.name} to measure it again.` };
+    }
     case "error":
       return { status: "error", ...fields, message: `${account.name}: ${failure.message}` };
   }

@@ -3,6 +3,7 @@ import { chmodSync, existsSync, linkSync, lstatSync, mkdirSync, readFileSync, re
 import path from "node:path";
 import { AGY_STATE_DIR, AGY_TOKEN_FILE } from "../identity.ts";
 import { readEgress, routeEnv, type Route, type Unusable } from "./egress.ts";
+import { clearQuotaCache } from "./quota-cache.ts";
 
 export const DEFAULT_ACCOUNT = "default" as AccountName;
 
@@ -104,13 +105,32 @@ export function account(name: AccountName, dir: string): Account {
   return egress.kind === "invalid" ? { name, dir, ...toggle, egress } : { name, dir, ...toggle, egress };
 }
 
-/** Writes or removes the disabled marker. Idempotent: enabling an enabled account and re-disabling both converge. */
+/**
+ * Writes or removes the disabled marker. Idempotent: enabling an enabled account and re-disabling both converge.
+ * The account's cached quota goes with it, so an account enabled again is measured afresh.
+ */
 export function setDisabled(account: Account, disabled: boolean, reason: string | null): void {
   const file = path.join(account.dir, DISABLED_FILE);
+  clearQuotaCache(account.dir);
   if (!disabled) return rmSync(file, { force: true });
   mkdirSync(account.dir, { recursive: true, mode: 0o700 });
   writeFileSync(file, `${reason ?? ""}\n`, { mode: 0o600 });
   chmodSync(file, 0o600);
+}
+
+/**
+ * Disables an account Google refuses with 403 VALIDATION_REQUIRED: it serves nothing until its owner verifies it in a
+ * browser and runs `agy-pool enable`. A marker that already exists wins, so the owner's own reason stays and callers
+ * that hit the wall together write it once.
+ */
+export function disableForVerification(account: Account, now: Date = new Date()): void {
+  const reason = `verification required (auto-disabled ${now.toISOString()}): verify ${account.name} in a browser, then run agy-pool enable ${account.name}`;
+  clearQuotaCache(account.dir);
+  try {
+    writeFileSync(path.join(account.dir, DISABLED_FILE), `${reason}\n`, { mode: 0o600, flag: "wx" });
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code !== "EEXIST") throw error;
+  }
 }
 
 export function isUsable(account: Account): account is UsableAccount {

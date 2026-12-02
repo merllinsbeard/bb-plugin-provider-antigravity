@@ -27,10 +27,11 @@ export default experimental_defineHostEntry({
   contract: poolHostContract,
   handlers: {
     [listAccountsMethod]: () => ({ accounts: listAccounts(paths()).map((account) => account.name) }),
-    [readAccountUsageMethod]: async ({ account: name }) => {
+    [readAccountUsageMethod]: async ({ account: name, refresh }) => {
       const account = listAccounts(paths()).find((candidate) => candidate.name === name);
       if (!account) return { found: false as const };
-      return { found: true as const, usage: accountUsage(account, await probeAccount(paths(), account, locateBinary)) };
+      const outcome = await probeAccount(paths(), account, locateBinary, { refresh: refresh === true });
+      return { found: true as const, usage: accountUsage(account, outcome) };
     },
   },
 });

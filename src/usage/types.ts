@@ -34,7 +34,11 @@ export type QuotaReading = {
 };
 
 export type ProbeFailure =
-  | { readonly status: "not_installed" | "unauthenticated" | "expired" }
+  /**
+   * `verification_required`: Google answers 403 VALIDATION_REQUIRED until the owner verifies the account in a browser.
+   * `disabled`: the account is out of the pool (`agy-pool disable`), so nobody asked Google.
+   */
+  | { readonly status: "not_installed" | "unauthenticated" | "expired" | "verification_required" | "disabled" }
   | { readonly status: "error"; readonly message: string };
 
 export type ProbeOutcome =

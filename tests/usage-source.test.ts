@@ -177,7 +177,7 @@ describe("Antigravity usage source", () => {
   it("reads exactly one account and returns its blocks unchanged", async () => {
     const source = setup();
     const measurement = await source.read(false, "acc2");
-    expect(source.reads()).toEqual([{ method: readAccountUsageMethod, input: { account: "acc2" }, hostId: "laptop" }]);
+    expect(source.reads()).toEqual([{ method: readAccountUsageMethod, input: { account: "acc2", refresh: false }, hostId: "laptop" }]);
     expect(measurement).toEqual({
       accountKey: null,
       observedAt: 1_000_000,

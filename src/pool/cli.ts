@@ -24,6 +24,7 @@ import { clearExhausted, exhaustionFile, markExhausted, readExhausted } from "./
 import { parseModelFamily } from "./family.ts";
 import { resolveAccount } from "./launcher.ts";
 import { probeAccount } from "./probe-account.ts";
+import { clearQuotaCache } from "./quota-cache.ts";
 import { SINCE_WINDOWS, formatReport, parseSince, scanConversations, type Since } from "./stats.ts";
 
 const home = os.homedir();
@@ -78,8 +79,12 @@ async function resolve(pidArg: string | undefined, rest: readonly string[]): Pro
   const refused = (rawAccount ?? "").split(",").flatMap((raw) => parseAccountName(raw) ?? []);
   const resetMs = Number(rawMs);
   const marks = exhaustionFile(paths.bindingsFile);
-  if (family !== null && refused[0] !== undefined && Number.isFinite(resetMs) && resetMs > 0)
+  if (family !== null && refused[0] !== undefined && Number.isFinite(resetMs) && resetMs > 0) {
     markExhausted(marks, refused[0], family, new Date(Date.now() + resetMs));
+    // The cached reading predates the refusal; a stale-mark check must not take it as live room.
+    const refusing = listAccounts(paths).find((account) => account.name === refused[0]);
+    if (refusing !== undefined) clearQuotaCache(refusing.dir);
+  }
   const agy = requireAgy();
   const resolution = await resolveAccount(
     {
@@ -146,12 +151,17 @@ function describeEgress(account: Account): string {
   }
 }
 
-async function list(): Promise<void> {
+const LIST_USAGE = "agy-pool: usage `agy-pool list [--refresh]`.";
+
+/** `list [--refresh]`: every account with its state and quota; `--refresh` measures past each account's cached probe. */
+async function list(args: readonly string[]): Promise<void> {
+  if (args.some((arg) => arg !== "--refresh")) fail(LIST_USAGE);
+  const refresh = args.includes("--refresh");
   const bindings = readBindings(paths.bindingsFile);
   const live = liveThreadCounts(bindings);
   const accounts = await Promise.all(
     listAccounts(paths).map(async (account) => {
-      const outcome = await probeAccount(paths, account, locateBinary);
+      const outcome = await probeAccount(paths, account, locateBinary, { refresh });
       return {
         name: account.name,
         dir: account.dir,
@@ -218,7 +228,7 @@ switch (command) {
     prepareLogin([arg ?? "", ...more]);
     break;
   case "list":
-    await list();
+    await list(arg === undefined ? [] : [arg, ...more]);
     break;
   case "sync":
     syncAll();

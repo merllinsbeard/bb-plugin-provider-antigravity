@@ -16,7 +16,7 @@ launch() {
 }
 
 case "${1:-}" in
-  list) exec node "$cli" list ;;
+  list) exec node "$cli" list "${@:2}" ;;
   sync) exec node "$cli" sync ;;
   stats) exec node "$cli" stats "${@:2}" ;;
   disable | enable) exec node "$cli" "$@" ;;
