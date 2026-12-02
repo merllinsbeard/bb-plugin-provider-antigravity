@@ -12,7 +12,16 @@ import {
   fitAvailableCommandsLine,
   providerCommandsPayloadBytes,
 } from "../src/pool/commands.ts";
-import { QUOTA_MESSAGE, exhaustedUntil, isQuotaError, markExhausted, quotaResetMs, readExhausted } from "../src/pool/exhaustion.ts";
+import {
+  QUOTA_MESSAGE,
+  classifyRefusal,
+  classifyRefusalError,
+  exhaustedUntil,
+  isQuotaError,
+  markExhausted,
+  quotaResetMs,
+  readExhausted,
+} from "../src/pool/exhaustion.ts";
 
 const launcher = fileURLToPath(new URL("../bin/agy-pool", import.meta.url));
 const fakeBin = fileURLToPath(new URL("./fixtures/fake-acp-agy", import.meta.url));
@@ -49,6 +58,16 @@ describe("exhaustion helpers", () => {
     expect(QUOTA_MESSAGE.test("⚠️ RESOURCE_EXHAUSTED: quota reached")).toBe(true);
     expect(QUOTA_MESSAGE.test("The error says Individual quota reached when the window fills.")).toBe(false);
     expect(isQuotaError("RESOURCE_EXHAUSTED: Individual quota reached")).toBe(true);
+  });
+
+  it("tells a verification refusal from a quota refusal, in agent messages and in errors", () => {
+    expect(classifyRefusal("\n⚠ Verification Required\n")).toBe("verification");
+    expect(classifyRefusal("\n⚠ Individual quota reached. Resets in 1h0m0s.\n")).toBe("quota");
+    expect(classifyRefusal("Google said Verification Required when the account was flagged.")).toBeNull();
+    expect(classifyRefusalError("PERMISSION_DENIED (code 403): Verify your account to continue.")).toBe("verification");
+    expect(classifyRefusalError('{"reason":"VALIDATION_REQUIRED"}')).toBe("verification");
+    expect(classifyRefusalError("RESOURCE_EXHAUSTED: Individual quota reached")).toBe("quota");
+    expect(classifyRefusalError("session not found")).toBeNull();
   });
 
   it("parses reset durations and falls back to 15 minutes", () => {
@@ -447,6 +466,62 @@ describe("agy-pool ACP relay failover", () => {
     const r = startRelay("thr_disabled_failover");
     expect(await ask(r, await openSession(r), "Hi")).toMatch(/^ERROR:agy-pool: every Antigravity account is out of Gemini quota/);
     expect(acpLog().some((e) => e.account === "alt")).toBe(false);
+  });
+
+  describe("an account Google wants verified", () => {
+    const disabledReason = (dir: string) =>
+      existsSync(path.join(dir, "agy-pool-disabled")) ? readFileSync(path.join(dir, "agy-pool-disabled"), "utf8").split("\n")[0] : null;
+    const chunks = (r: ReturnType<typeof startRelay>) =>
+      r.messages
+        .filter((m) => m.method === "session/update" && m.params?.update?.sessionUpdate === "agent_message_chunk")
+        .map((m) => m.params.update.content.text)
+        .join("");
+
+    it("moves a prompt agy answered with Verification Required to another account and disables the locked one", async () => {
+      setupAccount(stateDir(), { gemini5h: 0.4, acpMode: "ok" });
+      setupAccount(accountDir("alt"), { label: "alt", gemini5h: 0.9, acpMode: "verify" });
+
+      const r = startRelay("thr_verify");
+      expect(await ask(r, await openSession(r), "Hi")).toBe("ANSWER(default):Hi");
+      expect(chunks(r)).not.toContain("Verification Required");
+      expect(disabledReason(accountDir("alt"))).toMatch(/^verification required \(auto-disabled \S+\): .*agy-pool enable alt/);
+      expect(disabledReason(stateDir())).toBeNull();
+      expect(existsSync(statePath("exhausted.json"))).toBe(false);
+      expect(JSON.parse(readFileSync(statePath("bindings.json"), "utf8")).threads.thr_verify.account).toBe("default");
+    });
+
+    it("moves a prompt off an account whose agy answers with a verification error", async () => {
+      setupAccount(stateDir(), { gemini5h: 0.4, acpMode: "ok" });
+      setupAccount(accountDir("alt"), { label: "alt", gemini5h: 0.9, acpMode: "rpc-verify-error" });
+
+      const r = startRelay("thr_verify_rpc");
+      expect(await ask(r, await openSession(r), "Ping")).toBe("ANSWER(default):Ping");
+      expect(disabledReason(accountDir("alt"))).toMatch(/^verification required/);
+    });
+
+    it("fails the turn naming the verification when no account is left, instead of passing the warning off as a reply", async () => {
+      setupAccount(stateDir(), { gemini5h: 0.4, acpMode: "verify" });
+      setupAccount(accountDir("alt"), { label: "alt", gemini5h: 0.9, acpMode: "verify" });
+
+      const r = startRelay("thr_verify_all");
+      const reply = await ask(r, await openSession(r), "Hi");
+      expect(reply).toMatch(/^ERROR:agy-pool: account "default" needs Google account verification/);
+      expect(reply).toContain("agy-pool enable default");
+      expect(reply).toContain("every signed-in Antigravity account is disabled");
+      expect(chunks(r)).not.toContain("Verification Required");
+      expect(disabledReason(accountDir("alt"))).toMatch(/^verification required/);
+      expect(disabledReason(stateDir())).toMatch(/^verification required/);
+    });
+
+    it("keeps the owner's own reason on an account that was already disabled", async () => {
+      setupAccount(stateDir(), { gemini5h: 0.4, acpMode: "ok" });
+      setupAccount(accountDir("alt"), { label: "alt", gemini5h: 0.9, acpMode: "verify" });
+
+      const r = startRelay("thr_verify_pinned", { AGY_POOL_ACCOUNT: "alt" });
+      writeFileSync(path.join(accountDir("alt"), "agy-pool-disabled"), "saving it for Friday\n");
+      expect(await ask(r, await openSession(r), "Hi")).toMatch(/^ERROR:agy-pool: account "alt" needs Google account verification/);
+      expect(disabledReason(accountDir("alt"))).toBe("saving it for Friday");
+    });
   });
 
   describe("first prompt of a new session", () => {

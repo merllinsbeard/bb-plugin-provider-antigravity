@@ -26,6 +26,13 @@ if [ "$1" = "acp" ]; then
   cat
   exit "${AGY_FAKE_EXIT:-0}"
 fi
+# An account Google wants verified refuses every print run, /usage included, as
+# agy 1.5.22 does on 403 VALIDATION_REQUIRED (exit 1, JSON error, the same line on stderr).
+if [ "$1" = "-p" ] && [ "$(cat "$state/fake-print" 2>/dev/null)" = "verify" ]; then
+  echo '{"conversation_id":"","status":"ERROR","response":"","error":"Eligibility check failed: Your current account is not eligible for Antigravity. Verify your account to continue.\n\nAlternatively, try signing in with another personal Google account.","finished_reason":"error"}'
+  echo 'error: Eligibility check failed: Your current account is not eligible for Antigravity. Verify your account to continue.' >&2
+  exit 1
+fi
 # A print-mode prompt (not the /usage probe): an account whose fake-print says
 # "quota" refuses it the way agy 1.5 does (exit 3, JSON error, "Resets in").
 # "throttle" is a short rate limit: RESOURCE_EXHAUSTED with no reset.

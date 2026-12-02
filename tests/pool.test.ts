@@ -139,10 +139,28 @@ describe("pickAccount", () => {
 
   it("prefers an account with known room over one whose quota could not be read", () => {
     const pick = pickAccount([
-      { name: name("default"), quota: null, liveThreads: 0 },
+      { name: name("default"), quota: "failed", liveThreads: 0 },
       { name: name("alt"), quota: quota({ gemini5h: 0.01, geminiWeekly: 1 }), liveThreads: 5 },
     ]);
     expect(pick).toEqual({ ok: true, account: "alt" });
+  });
+
+  it("never gives a thread to an account whose probe failed while a readable account is out", () => {
+    const pick = pickAccount([
+      { name: name("default"), quota: quota({ gemini5h: 0, geminiWeekly: 0.5 }), liveThreads: 0 },
+      { name: name("alt"), quota: "failed", liveThreads: 0 },
+    ]);
+    expect(pick).toEqual({ ok: false, reason: "all-exhausted", nearestReset: { account: "default", at: new Date(RESET_5H).toISOString() } });
+  });
+
+  it("still starts a thread when no account's quota could be read, or on a lone account it did not probe", () => {
+    expect(
+      pickAccount([
+        { name: name("default"), quota: "failed", liveThreads: 1 },
+        { name: name("alt"), quota: "failed", liveThreads: 0 },
+      ]),
+    ).toEqual({ ok: true, account: "alt" });
+    expect(pickAccount([{ name: name("default"), quota: "unprobed", liveThreads: 3 }])).toEqual({ ok: true, account: "default" });
   });
 
   it("fails with the nearest reset when every account is exhausted", () => {
@@ -348,7 +366,7 @@ describe("agy-pool launcher", () => {
   const accountDir = (account: string) => path.join(home, ".local", "share", "agy-accounts", account);
   const bindings = () => JSON.parse(readFileSync(path.join(home, ".local", "state", "agy-pool", "bindings.json"), "utf8"));
 
-  function account(dir: string, opts: { usage?: Fractions; signedIn?: boolean; label?: string; proxy?: string; print?: "quota" | "throttle" }) {
+  function account(dir: string, opts: { usage?: Fractions; signedIn?: boolean; label?: string; proxy?: string; print?: "quota" | "throttle" | "verify" }) {
     mkdirSync(dir, { recursive: true });
     if (opts.print) writeFileSync(path.join(dir, "fake-print"), opts.print);
     if (opts.proxy !== undefined) writeFileSync(path.join(dir, "agy-pool-proxy"), `${opts.proxy}\n`, { mode: 0o600 });
@@ -671,6 +689,63 @@ describe("agy-pool launcher", () => {
       const run = await launch({ BB_THREAD_ID: "thr_none" });
       expect(run.code).toBe(1);
       expect(run.stderr).toContain("every signed-in Antigravity account is disabled (default). Run `agy-pool enable <name>`.");
+    });
+  });
+
+  describe("quota probes", () => {
+    const usageCalls = () => (existsSync(log) ? readFileSync(log, "utf8").trim().split("\n").filter((line) => line.startsWith("-p /usage")) : []);
+    const cacheFile = (dir: string) => path.join(dir, "agy-pool-quota-cache.json");
+    const disabledReason = (dir: string) => readFileSync(path.join(dir, "agy-pool-disabled"), "utf8").split("\n")[0];
+
+    it("lists a disabled account without asking Google for its quota", async () => {
+      account(accountDir("alt"), { usage: { gemini5h: 1, geminiWeekly: 1 }, label: "alt" });
+      await launch({}, ["disable", "alt", "verify in browser"]);
+      const listed = JSON.parse((await launch({}, ["list"])).stdout).accounts;
+      expect(listed[1]).toMatchObject({ name: "alt", disabled: true, quota: null, quotaStatus: { status: "disabled" } });
+      expect(usageCalls()).toHaveLength(1);
+    });
+
+    it("answers a second list from each account's own cache, and --refresh measures again", async () => {
+      account(accountDir("alt"), { usage: { gemini5h: 1, geminiWeekly: 1 }, label: "alt" });
+      await launch({}, ["list"]);
+      expect(usageCalls()).toHaveLength(2);
+      const again = JSON.parse((await launch({}, ["list"])).stdout).accounts;
+      expect(usageCalls()).toHaveLength(2);
+      expect(again[1].quota.map((w: { label: string }) => w.label)).toContain("5h · Gemini");
+      expect(statSync(cacheFile(accountDir("alt"))).mode & 0o777).toBe(0o600);
+      await launch({}, ["list", "--refresh"]);
+      expect(usageCalls()).toHaveLength(4);
+    });
+
+    it("measures again when an account's cache is unreadable", async () => {
+      account(accountDir("alt"), { usage: { gemini5h: 1, geminiWeekly: 1 }, label: "alt" });
+      await launch({}, ["list"]);
+      writeFileSync(cacheFile(accountDir("alt")), "{not json");
+      const listed = JSON.parse((await launch({}, ["list"])).stdout).accounts;
+      expect(listed[1].quota).not.toBeNull();
+      expect(usageCalls()).toHaveLength(3);
+    });
+
+    it("disables an account whose probe meets Google's verification wall and stops probing it", async () => {
+      account(accountDir("alt"), { usage: { gemini5h: 1, geminiWeekly: 1 }, label: "alt", print: "verify" });
+      const listed = JSON.parse((await launch({}, ["list"])).stdout).accounts;
+      expect(listed[1].quotaStatus).toEqual({ status: "verification_required" });
+      expect(disabledReason(accountDir("alt"))).toMatch(/^verification required \(auto-disabled \S+\): .*agy-pool enable alt/);
+      await launch({}, ["list"]);
+      expect(usageCalls()).toHaveLength(2);
+      expect(accountOf((await launch({ BB_THREAD_ID: "thr_locked" })).stdout)).toBe("default");
+    });
+
+    it("runs a print prompt again elsewhere when its account needs verification, without marking quota", async () => {
+      account(accountDir("alt"), { usage: { gemini5h: 1, geminiWeekly: 1 }, label: "alt" });
+      await launch({}, ["list"]);
+      writeFileSync(path.join(accountDir("alt"), "fake-print"), "verify");
+      const run = await launch({}, ["-p", "draw an apple", "--model", "gemini-3.8-flash-low", "--output-format", "json"]);
+      expect(run.code).toBe(0);
+      expect(JSON.parse(run.stdout).response).toBe("ran on default");
+      expect(run.stderr).toContain('agy-pool: account "alt" needs Google account verification');
+      expect(disabledReason(accountDir("alt"))).toMatch(/^verification required/);
+      expect(existsSync(path.join(home, ".local", "state", "agy-pool", "exhausted.json"))).toBe(false);
     });
   });
 

@@ -200,6 +200,28 @@ describe("Antigravity usage source", () => {
     expect(source.reads()).toHaveLength(3);
   });
 
+  it("serves a cached error for 60 s too, so a failing account is not measured on every view", async () => {
+    const source = setup();
+    source.state.next = async () => ({ status: "error", accountEmail: null, planLabel: null, message: "acc2: proxy down" });
+    await source.read();
+    vi.setSystemTime(1_000_000 + 59_999);
+    expect((await source.read()).usage).toMatchObject({ status: "error", message: "acc2: proxy down" });
+    expect(source.reads()).toHaveLength(1);
+    vi.setSystemTime(1_000_000 + 60_000);
+    await source.read();
+    expect(source.reads()).toHaveLength(2);
+  });
+
+  it("asks the host for a fresh measurement only when refresh is requested", async () => {
+    const source = setup();
+    await source.read(false);
+    await source.read(true);
+    expect(source.reads().map((call) => call.input)).toEqual([
+      { account: "default", refresh: false },
+      { account: "default", refresh: true },
+    ]);
+  });
+
   it("shares an in-flight read and starts a fresh one when refresh arrives behind it", async () => {
     const source = setup();
     const releases: Array<() => void> = [];
