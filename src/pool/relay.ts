@@ -70,6 +70,8 @@ type Prompt = {
   produced: boolean;
   /** agy's refusal and every line after it, held back from bb. */
   refusal: Refusal | null;
+  /** agy's own error that ended the turn, held back from bb and sent as the turn's error. */
+  failure: string | null;
   /** Number of account swaps already performed for this prompt. */
   swaps: number;
   /** Accounts that refused this prompt, newest first, so a swap never returns to one of them. */
@@ -80,6 +82,9 @@ const CONTINUE_PROMPT =
   "The previous reply was cut off by an account limit and the session moved to another account. Continue the task from where it stopped.";
 const OUTPUT_UPDATES = new Set(["agent_message_chunk", "agent_thought_chunk", "tool_call", "tool_call_update", "plan"]);
 const MAX_SWAPS = 10;
+// agy reports a turn it could not run, such as a bb tool schema its RE2 cannot compile, as one agent message
+// "\n⚠ agent executor error: …\n" and a normal end_turn. Another account would fail the same way, so the turn fails.
+const AGENT_ERROR = /^\s*⚠\uFE0F?\s*agent executor error/i;
 
 const paths = poolPaths(process.env, os.homedir());
 const cli = fileURLToPath(new URL("./cli.ts", import.meta.url));
@@ -305,6 +310,7 @@ class Relay {
         family: model === undefined ? null : modelFamily(model),
         produced: false,
         refusal: null,
+        failure: null,
         swaps: 0,
         refusedBy: [],
       };
@@ -338,6 +344,10 @@ class Relay {
       if (prompt) {
         this.prompts.delete(key);
         if (prompt.refusal) return void this.swap(prompt, line);
+        if (prompt.failure !== null) {
+          const reason = `agy: ${prompt.failure.trim().replace(/^⚠\uFE0F?\s*/, "")}`;
+          return out(JSON.stringify({ jsonrpc: "2.0", id: message.id, error: { code: -32000, message: reason } }));
+        }
         if (message.error !== undefined) {
           const errorText = JSON.stringify(message.error);
           const kind = classifyRefusalError(errorText);
@@ -361,9 +371,17 @@ class Relay {
           if (update.sessionUpdate === "agent_message_chunk") prompt.refusal.text += text;
           return;
         }
+        if (prompt.failure !== null) {
+          prompt.failure += text;
+          return;
+        }
         const kind = update.sessionUpdate === "agent_message_chunk" ? classifyRefusal(text) : null;
         if (kind !== null) {
           prompt.refusal = { kind, text, lines: [line] };
+          return;
+        }
+        if (update.sessionUpdate === "agent_message_chunk" && AGENT_ERROR.test(text)) {
+          prompt.failure = text;
           return;
         }
         if (OUTPUT_UPDATES.has(update.sessionUpdate ?? "")) prompt.produced = true;
@@ -487,6 +505,7 @@ class Relay {
         family: prompt.family,
         produced: false,
         refusal: null,
+        failure: null,
         swaps: prompt.swaps + 1,
         refusedBy,
       });
