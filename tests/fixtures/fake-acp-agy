@@ -110,6 +110,13 @@ rl.on("line", (line) => {
         },
       });
       send({ jsonrpc: "2.0", id: msg.id, result: { stopReason: "end_turn" } });
+    } else if (mode === "executor-error") {
+      // agy's whole answer when it cannot build its toolbox, captured live on 06.12.2026 (thr_2b3rspqia2).
+      const text =
+        "\n⚠ agent executor error: building toolbox: tool \"mcp_bb-bridge_artifact_publish\" advertises an invalid parameter schema: " +
+        "'^(?!\\.{1,2}$)[^/\\\\\\0]+$' is not valid regex: error parsing regexp: invalid or unsupported Perl syntax: `(?!`\n";
+      send({ jsonrpc: "2.0", method: "session/update", params: { sessionId: sid, update: { sessionUpdate: "agent_message_chunk", content: { type: "text", text } } } });
+      send({ jsonrpc: "2.0", id: msg.id, result: { stopReason: "end_turn" } });
     } else if (mode === "verify") {
       // agy's whole answer when Google returns 403 VALIDATION_REQUIRED, captured live on 02.12.2026.
       send({

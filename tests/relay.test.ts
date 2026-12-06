@@ -470,6 +470,20 @@ describe("agy-pool ACP relay failover", () => {
     expect(acpLog().some((e) => e.account === "alt")).toBe(false);
   });
 
+  it("fails the turn with agy's executor error instead of passing it off as a reply, and stays on the account", async () => {
+    setupAccount(stateDir(), { gemini5h: 0.4, acpMode: "ok" });
+    setupAccount(accountDir("alt"), { label: "alt", gemini5h: 0.9, acpMode: "executor-error" });
+
+    const r = startRelay("thr_executor_error");
+    const reply = await ask(r, await openSession(r), "Hi");
+    expect(reply).toMatch(/^ERROR:agy: agent executor error: building toolbox: tool "mcp_bb-bridge_artifact_publish"/);
+    expect(reply).toContain("invalid or unsupported Perl syntax");
+    const shown = r.messages.filter((m) => m.params?.update?.sessionUpdate === "agent_message_chunk").map((m) => m.params.update.content.text);
+    expect(shown.join("")).not.toContain("agent executor error");
+    expect(acpLog().filter((e) => e.method === "session/prompt").map((e) => e.account)).toEqual(["alt"]);
+    expect(existsSync(statePath("exhausted.json"))).toBe(false);
+  });
+
   describe("an account Google wants verified", () => {
     const disabledReason = (dir: string) =>
       existsSync(path.join(dir, "agy-pool-disabled")) ? readFileSync(path.join(dir, "agy-pool-disabled"), "utf8").split("\n")[0] : null;
