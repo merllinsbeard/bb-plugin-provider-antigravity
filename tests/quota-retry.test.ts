@@ -24,6 +24,8 @@ type Setup = {
   logs?: Record<string, Row[]>;
   /** Plugin metadata a thread already carries, such as an earlier hand-off. */
   metadata?: Record<string, Record<string, unknown>>;
+  /** What core answers to `threads.send`; it queues by default. */
+  send?: (args: unknown) => Promise<unknown>;
 };
 type Row = { id: string; type: string; createdAt?: number; data?: Record<string, unknown> };
 
@@ -32,7 +34,7 @@ const WORKER: Thread = { parentThreadId: "thr_origin", visibility: "hidden", ori
 const OWNER: Thread = {};
 
 /** Both quota listeners on one fake host, wired the way `server.ts` wires them. */
-function host({ settings = {}, threads, errors = {}, retry = async () => ({ delivery: "queued" }), listDelayMs = 0, logs = {}, metadata: preset = {} }: Setup) {
+function host({ settings = {}, threads, errors = {}, retry = async () => ({ delivery: "queued" }), listDelayMs = 0, logs = {}, metadata: preset = {}, send = async () => ({ ok: true, delivery: "queued" }) }: Setup) {
   const metadata = new Map<string, Record<string, unknown>>(Object.entries(preset));
   const log = (threadId: string): Row[] => {
     if (logs[threadId] !== undefined) return logs[threadId];
@@ -75,7 +77,7 @@ function host({ settings = {}, threads, errors = {}, retry = async () => ({ deli
         },
         defaultExecutionOptions: async () => null,
         spawn: async () => ({ id: `thr_next${++spawned}` }),
-        send: async () => ({ ok: true, delivery: "queued" }),
+        send,
       },
       plugins: { callRpc: async () => ({ ok: true, channels: ["mobile"] }) },
     } as never,
@@ -234,21 +236,23 @@ describe("a visible top-level thread whose pool is out", () => {
     }
   });
 
+  /** Handed off at evt_1 on a long pause; ten minutes before that reset a child's notice fails the thread again. */
+  const pool = { message: "Provider error", detail: poolOut(inMinutes(10)) };
+  const episode: Row[] = [
+    { id: "req_1", type: "client/turn/requested", data: { input: [{ type: "text", text: "the task" }] } },
+    { id: "evt_1", type: "provider/error", createdAt: NOW - 50 * MIN, data: pool },
+    { id: "done_1", type: "turn/completed", data: { status: "failed" } },
+    { id: "req_2", type: "client/turn/requested", data: { input: [{ type: "text", text: "a child finished" }] } },
+    { id: "evt_2", type: "provider/error", data: pool },
+  ];
+  const inEpisode = { thr_owner: { quotaHandoff: { failureEventId: "evt_1", successorThreadId: "thr_succ" } } };
+
   it("sends a short pause inside a live hand-off episode to the successor instead of waking the thread at the reset", async () => {
-    const reset = inMinutes(10);
-    const pool = { message: "Provider error", detail: poolOut(reset) };
-    const episode: Row[] = [
-      { id: "req_1", type: "client/turn/requested", data: { input: [{ type: "text", text: "the task" }] } },
-      { id: "evt_1", type: "provider/error", createdAt: NOW - 50 * MIN, data: pool },
-      { id: "done_1", type: "turn/completed", data: { status: "failed" } },
-      { id: "req_2", type: "client/turn/requested", data: { input: [{ type: "text", text: "a child finished" }] } },
-      { id: "evt_2", type: "provider/error", data: pool },
-    ];
     for (const together of [false, true]) {
       const { fail, retries, spawns, sends } = host({
         threads: { thr_owner: OWNER, thr_succ: OWNER },
         logs: { thr_owner: episode },
-        metadata: { thr_owner: { quotaHandoff: { failureEventId: "evt_1", successorThreadId: "thr_succ" } } },
+        metadata: inEpisode,
         listDelayMs: together ? 5 : 0,
       });
       expect(await fail("thr_owner", { together })).toEqual([]);
@@ -257,6 +261,18 @@ describe("a visible top-level thread whose pool is out", () => {
       expect(sends().map((send) => send.threadId)).toEqual(["thr_succ"]);
       expect(JSON.stringify(sends()[0]?.input)).toContain("a child finished");
     }
+  });
+
+  it("starts a new successor, and queues no retry, when forwarding a short pause to the live one fails", async () => {
+    const { fail, retries, spawns } = host({
+      threads: { thr_owner: OWNER, thr_succ: OWNER },
+      logs: { thr_owner: episode },
+      metadata: inEpisode,
+      send: async () => Promise.reject(new Error("send failed")),
+    });
+    expect(await fail("thr_owner")).toEqual([]);
+    expect(retries()).toEqual([]);
+    expect(spawns()).toHaveLength(1);
   });
 
   it("waits for the reset instead when the hand-off is off", async () => {
