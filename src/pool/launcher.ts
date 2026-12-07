@@ -65,10 +65,19 @@ function launchable(account: Account): Resolution {
 export async function resolveAccount(ports: ResolvePorts, request: LaunchRequest): Promise<Resolution> {
   const accounts = listAccounts(ports.paths);
   const oneShot = request.oneShot === true;
-  if (request.requestedAccount !== null || (request.threadId === null && !oneShot)) {
-    const name = request.requestedAccount ?? DEFAULT_ACCOUNT;
-    const account = byName(accounts, name);
-    if (!account) return { ok: false, message: `agy-pool: no account named "${name}".` };
+  if (request.requestedAccount !== null) {
+    const account = byName(accounts, request.requestedAccount);
+    if (!account) return { ok: false, message: `agy-pool: no account named "${request.requestedAccount}".` };
+    return launchable(account);
+  }
+  if (request.threadId === null && !oneShot) {
+    // A launch outside any thread is bb reading the provider's model catalog, which agy answers per account. On 07.12
+    // `default` lost its plan, agy there offered only Gemini 4 Hydrogen, and every new Neon thread failed with "Unknown
+    // model ID". A disabled `default` therefore gives way to the first enabled signed-in account.
+    const fallback = accounts.find((account) => !account.disabled && isUsable(account) && isAuthenticated(account));
+    const preferred = byName(accounts, DEFAULT_ACCOUNT);
+    const account = preferred !== undefined && !preferred.disabled ? preferred : (fallback ?? preferred);
+    if (!account) return { ok: false, message: `agy-pool: no account named "${DEFAULT_ACCOUNT}".` };
     return launchable(account);
   }
   const threadId = oneShot ? null : request.threadId;
