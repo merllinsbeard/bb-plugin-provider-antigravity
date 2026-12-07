@@ -689,6 +689,14 @@ describe("agy-pool launcher", () => {
       expect(accountOf((await launch({ BB_THREAD_ID: "thr_on" })).stdout)).toBe("alt");
     });
 
+    it("reads the model catalog outside a thread on default, or on the first enabled account while default is disabled", async () => {
+      account(accountDir("alt"), { usage: { gemini5h: 1, geminiWeekly: 1 }, label: "alt" });
+      expect(accountOf((await launch({})).stdout)).toBe("default");
+      await launch({}, ["disable", "default", "plan lost"]);
+      expect(accountOf((await launch({})).stdout)).toBe("alt");
+      expect(accountOf((await launch({ AGY_POOL_ACCOUNT: "default" })).stdout)).toBe("default");
+    });
+
     it("moves a thread bound to an account that was disabled since", async () => {
       account(accountDir("alt"), { usage: { gemini5h: 1, geminiWeekly: 1 }, label: "alt" });
       expect(accountOf((await launch({ BB_THREAD_ID: "thr_moved" })).stdout)).toBe("alt");
