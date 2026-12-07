@@ -1,7 +1,9 @@
-// When the whole Antigravity pool is out of quota, a thread the owner works in
-// directly continues on another provider the way bb's own "Hand off to new
-// thread" does: a new thread in the same environment whose prompt starts with
-// `Continue from @thread:<id>`. Child threads stay out: their parent agent gets
+// When the whole Antigravity pool is out of quota for longer than a short pause,
+// a thread the owner works in directly continues on another provider the way
+// bb's own "Hand off to new thread" does: a new thread in the same environment
+// whose prompt starts with `Continue from @thread:<id>`. A short pause is left to
+// the retry listener (`quota-retry.ts`), which waits for the reset on
+// Antigravity and asks for the hand-off only once its retries run out. Child threads stay out: their parent agent gets
 // the failure and applies its own fallback, and two actors relaunching the same
 // work is what this must not cause. Plugin-spawned threads stay out because the
 // plugin that started them owns their retries.
@@ -32,6 +34,18 @@ export type PoolExhaustion = {
 export function parsePoolExhaustion(text: string): PoolExhaustion | null {
   const match = POOL_EXHAUSTED.exec(text);
   return match === null ? null : { family: match[1] ?? null, resetsAt: match[2] ?? null };
+}
+
+/**
+ * Whether a thread the owner works in waits for its pool on Antigravity instead of handing off: the pool named a reset
+ * at most `handoffAfterMinutes` after the failure. On 07.12 a thread handed off at 12:16:25 with Gemini back at 12:18,
+ * the owner wrote to the original thread again, and two threads worked on one task. Both quota listeners measure from
+ * the failure's own time, so they cannot disagree on a reset near the limit.
+ */
+export function waitsForReset(exhaustion: PoolExhaustion, failedAtMs: number, handoffAfterMinutes: number): boolean {
+  if (exhaustion.resetsAt === null || handoffAfterMinutes <= 0) return false;
+  const resetsAtMs = Date.parse(exhaustion.resetsAt);
+  return !Number.isNaN(resetsAtMs) && resetsAtMs - failedAtMs <= handoffAfterMinutes * 60_000;
 }
 
 /** A thread the owner works in directly: visible, top level, not started by a plugin. */
@@ -176,7 +190,10 @@ async function announce(bb: BbPluginApi, thread: ThreadResponse, exhaustion: Poo
   }
 }
 
-/** Returns its settings, so the retry listener reads the one `quotaHandoff` switch and leaves hand-off cases to it. */
+/**
+ * Returns the settings and the hand-off itself: the retry listener reads the `quotaHandoff` switch and the short-pause
+ * limit, leaves longer pauses to this listener, and hands off a short one whose retries ran out.
+ */
 export function registerQuotaHandoff(bb: BbPluginApi) {
   const settings = bb.settings.define({
     quotaHandoff: {
@@ -186,67 +203,87 @@ export function registerQuotaHandoff(bb: BbPluginApi) {
         "When every Antigravity account is out of quota, a visible top-level thread continues in a new thread on the provider below.",
       default: true,
     },
+    quotaHandoffAfterMinutes: {
+      type: "number",
+      label: "Wait for a short quota pause up to (minutes)",
+      description:
+        "A visible top-level thread whose pool comes back within this many minutes waits for the reset on Antigravity, and hands off only after a longer pause or its fourth failed retry. 0 hands off at once.",
+      default: 15,
+    },
     quotaHandoffProvider: { type: "string", label: "Hand-off provider", default: "claude-code" },
     quotaHandoffModel: { type: "string", label: "Hand-off model", default: "claude-opus-5-5" },
     quotaHandoffReasoning: { type: "string", label: "Hand-off reasoning level", default: "medium" },
   });
-  // A thread whose failure is being handed off right now; metadata guards across reloads, this guards one process.
-  const inFlight = new Set<string>();
+  // One failure of a thread is settled at a time: bb announces a failure more than once, and the retry listener asks for
+  // the hand-off of a failure this listener left to it. The metadata record turns the later ones into no-ops.
+  const settling = new Map<string, Promise<void>>();
+  const settle = (thread: ThreadResponse, shortPauseWaits: boolean): Promise<void> => {
+    const current = (settling.get(thread.id) ?? Promise.resolve()).catch(() => undefined).then(() => settleFailure(thread, shortPauseWaits));
+    settling.set(thread.id, current);
+    const forget = () => {
+      if (settling.get(thread.id) === current) settling.delete(thread.id);
+    };
+    current.then(forget, forget);
+    return current;
+  };
+
+  async function settleFailure(thread: ThreadResponse, shortPauseWaits: boolean): Promise<void> {
+    const config = await settings.get();
+    if (!config.quotaHandoff) return;
+    // The newest of these is what failed this turn: a prompt error is provider/error (agy-pool's text in `detail`), a
+    // start-up error is system/error. A turn request on top means this turn left no error, so an older one cannot count.
+    const [failure] = await bb.sdk.threads.events.list({
+      threadId: thread.id,
+      order: "desc",
+      limit: "1",
+      types: ["provider/error", "system/error", "client/turn/requested"],
+    });
+    if (failure === undefined || failure.type === "client/turn/requested") return;
+    const data = failure.data as { message?: unknown; detail?: unknown };
+    const exhaustion = parsePoolExhaustion([data.message, data.detail].filter((part) => typeof part === "string").join("\n"));
+    if (exhaustion === null) return;
+    if (shortPauseWaits && waitsForReset(exhaustion, failure.createdAt, config.quotaHandoffAfterMinutes)) return;
+    const record = readRecord(await bb.sdk.threads.getPluginMetadata({ threadId: thread.id }));
+    if (record?.failureEventId === failure.id) return;
+    if (record !== null && (await forwardToSuccessor(bb, thread, record, failure))) return;
+    // Claim the failure before spawning: a crash between the two loses one hand-off rather than doubling it.
+    await bb.sdk.threads.updatePluginMetadata({
+      threadId: thread.id,
+      set: { [RECORD_KEY]: { failureEventId: failure.id, successorThreadId: null } },
+    });
+    const execution = await bb.sdk.threads.defaultExecutionOptions({ threadId: thread.id });
+    const successor = await bb.sdk.threads.spawn({
+      projectId: thread.projectId,
+      environment: thread.environmentId === null ? { type: "project-default" } : { type: "reuse", environmentId: thread.environmentId },
+      providerId: config.quotaHandoffProvider,
+      model: config.quotaHandoffModel,
+      reasoningLevel: config.quotaHandoffReasoning,
+      ...(execution === null ? {} : { permissionMode: execution.permissionMode }),
+      executionInputSources: {
+        providerId: "explicit",
+        model: "explicit",
+        reasoningLevel: "explicit",
+        ...(execution === null ? {} : { permissionMode: "explicit" as const }),
+      },
+      input: continuationInput(thread, exhaustion),
+      // The owner finds the task by its name in the sidebar; a generated "Continue interrupted task" hid it on 25.11.
+      ...(thread.title === null ? {} : { title: thread.title }),
+      visibility: "visible",
+    });
+    await bb.sdk.threads.updatePluginMetadata({
+      threadId: thread.id,
+      set: { [RECORD_KEY]: { failureEventId: failure.id, successorThreadId: successor.id } },
+    });
+    bb.log.info(`Thread ${thread.id} ran out of Antigravity quota; continued in ${successor.id}.`);
+    await announce(bb, thread, exhaustion, successor.id);
+  }
 
   bb.events.on("thread.failed", async ({ thread }) => {
-    if (!isOwnerThread(thread) || inFlight.has(thread.id)) return;
-    inFlight.add(thread.id);
-    try {
-      const config = await settings.get();
-      if (!config.quotaHandoff) return;
-      // The newest of these is what failed this turn: a prompt error is provider/error (agy-pool's text in `detail`), a
-      // start-up error is system/error. A turn request on top means this turn left no error, so an older one cannot count.
-      const [failure] = await bb.sdk.threads.events.list({
-        threadId: thread.id,
-        order: "desc",
-        limit: "1",
-        types: ["provider/error", "system/error", "client/turn/requested"],
-      });
-      if (failure === undefined || failure.type === "client/turn/requested") return;
-      const data = failure.data as { message?: unknown; detail?: unknown };
-      const exhaustion = parsePoolExhaustion([data.message, data.detail].filter((part) => typeof part === "string").join("\n"));
-      if (exhaustion === null) return;
-      const record = readRecord(await bb.sdk.threads.getPluginMetadata({ threadId: thread.id }));
-      if (record?.failureEventId === failure.id) return;
-      if (record !== null && (await forwardToSuccessor(bb, thread, record, failure))) return;
-      // Claim the failure before spawning: a crash between the two loses one hand-off rather than doubling it.
-      await bb.sdk.threads.updatePluginMetadata({
-        threadId: thread.id,
-        set: { [RECORD_KEY]: { failureEventId: failure.id, successorThreadId: null } },
-      });
-      const execution = await bb.sdk.threads.defaultExecutionOptions({ threadId: thread.id });
-      const successor = await bb.sdk.threads.spawn({
-        projectId: thread.projectId,
-        environment: thread.environmentId === null ? { type: "project-default" } : { type: "reuse", environmentId: thread.environmentId },
-        providerId: config.quotaHandoffProvider,
-        model: config.quotaHandoffModel,
-        reasoningLevel: config.quotaHandoffReasoning,
-        ...(execution === null ? {} : { permissionMode: execution.permissionMode }),
-        executionInputSources: {
-          providerId: "explicit",
-          model: "explicit",
-          reasoningLevel: "explicit",
-          ...(execution === null ? {} : { permissionMode: "explicit" as const }),
-        },
-        input: continuationInput(thread, exhaustion),
-        // The owner finds the task by its name in the sidebar; a generated "Continue interrupted task" hid it on 25.11.
-        ...(thread.title === null ? {} : { title: thread.title }),
-        visibility: "visible",
-      });
-      await bb.sdk.threads.updatePluginMetadata({
-        threadId: thread.id,
-        set: { [RECORD_KEY]: { failureEventId: failure.id, successorThreadId: successor.id } },
-      });
-      bb.log.info(`Thread ${thread.id} ran out of Antigravity quota; continued in ${successor.id}.`);
-      await announce(bb, thread, exhaustion, successor.id);
-    } finally {
-      inFlight.delete(thread.id);
-    }
+    if (isOwnerThread(thread)) await settle(thread, true);
   });
-  return settings;
+  return {
+    get: () => settings.get(),
+    /** Hands off a failure whose short pause the retry listener stopped waiting for. */
+    handOff: (thread: ThreadResponse) => settle(thread, false),
+  };
 }

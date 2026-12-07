@@ -10,7 +10,7 @@ const poolOut = (resetsAt: string, family = "Gemini") =>
   `agy-pool: every Antigravity account is out of ${family} quota. The nearest reset is ${resetsAt} (account "acc2").`;
 
 type Thread = Partial<Parameters<typeof makeThreadResponse>[0]>;
-type Failure = { message: string; detail?: string; type?: "system/error" | "provider/error" };
+type Failure = { message: string; detail?: string; type?: "system/error" | "provider/error"; /** When bb recorded it; now by default. */ at?: number };
 type Setup = {
   settings?: Record<string, string | boolean | number>;
   threads: Record<string, Thread>;
@@ -18,6 +18,8 @@ type Setup = {
   errors?: Record<string, Failure>;
   /** What core answers to `threads.retry`; it accepts by default. */
   retry?: (args: unknown) => Promise<unknown>;
+  /** A slow event log, so the two listeners of one failure overlap. */
+  listDelayMs?: number;
 };
 
 const CHILD: Thread = { parentThreadId: "thr_parent" };
@@ -25,7 +27,7 @@ const WORKER: Thread = { parentThreadId: "thr_origin", visibility: "hidden", ori
 const OWNER: Thread = {};
 
 /** Both quota listeners on one fake host, wired the way `server.ts` wires them. */
-function host({ settings = {}, threads, errors = {}, retry = async () => ({ delivery: "queued" }) }: Setup) {
+function host({ settings = {}, threads, errors = {}, retry = async () => ({ delivery: "queued" }), listDelayMs = 0 }: Setup) {
   const metadata = new Map<string, Record<string, unknown>>();
   let spawned = 0;
   const { bb, harness } = createFakePluginHost({
@@ -40,12 +42,13 @@ function host({ settings = {}, threads, errors = {}, retry = async () => ({ deli
         },
         events: {
           list: async ({ threadId, order }: { threadId: string; order?: string }) => {
+            if (listDelayMs > 0) await new Promise((resolve) => setTimeout(resolve, listDelayMs));
             const error = errors[threadId];
             const rows = [
               { id: `req_${threadId}`, seq: 1, type: "client/turn/requested", data: {} },
               ...(error === undefined
                 ? []
-                : [{ id: `evt_${threadId}`, seq: 2, type: error.type ?? "provider/error", data: { message: error.message, detail: error.detail } }]),
+                : [{ id: `evt_${threadId}`, seq: 2, createdAt: error.at ?? NOW, type: error.type ?? "provider/error", data: { message: error.message, detail: error.detail } }]),
             ];
             return order === "desc" ? rows.reverse().slice(0, 1) : rows;
           },
@@ -65,21 +68,25 @@ function host({ settings = {}, threads, errors = {}, retry = async () => ({ deli
   registerQuotaRetry(bb, registerQuotaHandoff(bb));
 
   /** bb's two announcements of one failed turn: `turn.failed` for retry policies, `thread.failed` for the hand-off. */
-  const fail = async (threadId: string, turn: { attemptNumber?: number; errorInfo?: unknown } = {}) => {
-    const retried = await harness.behavior.emitThreadEvent("turn.failed", {
-      threadId,
-      requestId: `creq_${threadId}`,
-      turnId: null,
-      errorInfo: (turn.errorInfo ?? null) as never,
-      inputAccepted: true,
-      rateLimits: null,
-      attemptNumber: turn.attemptNumber ?? 1,
-      originPluginId: null,
-    });
-    const handedOff = await harness.behavior.emitThreadEvent("thread.failed", {
-      thread: await bb.sdk.threads.get({ threadId }).catch(() => makeThreadResponse({ id: threadId })),
-      error: null,
-    });
+  const fail = async (threadId: string, turn: { attemptNumber?: number; errorInfo?: unknown; together?: boolean } = {}) => {
+    const turnFailed = () =>
+      harness.behavior.emitThreadEvent("turn.failed", {
+        threadId,
+        requestId: `creq_${threadId}`,
+        turnId: null,
+        errorInfo: (turn.errorInfo ?? null) as never,
+        inputAccepted: true,
+        rateLimits: null,
+        attemptNumber: turn.attemptNumber ?? 1,
+        originPluginId: null,
+      });
+    const threadFailed = async () =>
+      harness.behavior.emitThreadEvent("thread.failed", {
+        thread: await bb.sdk.threads.get({ threadId }).catch(() => makeThreadResponse({ id: threadId })),
+        error: null,
+      });
+    // bb does not order the two; `together` delivers them at once, as a busy server can.
+    const [retried, handedOff] = turn.together ? await Promise.all([turnFailed(), threadFailed()]) : [await turnFailed(), await threadFailed()];
     return [...retried.errors, ...handedOff.errors];
   };
   const retries = () => harness.inspection.sdk.callsTo("threads.retry").map(([args]) => args as { threadId: string; turnRequestId: string; sendAt: number; reason: string });
@@ -168,11 +175,47 @@ describe("retry after a short whole-pool quota pause", () => {
 describe("a visible top-level thread whose pool is out", () => {
   const errors = { thr_owner: { message: "Provider error", detail: poolOut(inMinutes(20)) } };
 
-  it("hands off and queues no retry while the hand-off is on", async () => {
+  it("hands off and queues no retry when the reset is more than 15 minutes away", async () => {
     const { fail, retries, spawns } = host({ threads: { thr_owner: OWNER }, errors });
     expect(await fail("thr_owner")).toEqual([]);
     expect(spawns()).toHaveLength(1);
     expect(retries()).toEqual([]);
+  });
+
+  it("waits on Antigravity for a reset 95 seconds away instead of handing off (07.12, 12:16:25 to 12:18:00)", async () => {
+    const reset = new Date(NOW + 95_000).toISOString();
+    const { fail, retries, spawns } = host({ threads: { thr_owner: OWNER }, errors: { thr_owner: { message: "Provider error", detail: poolOut(reset) } } });
+    expect(await fail("thr_owner")).toEqual([]);
+    expect(spawns()).toHaveLength(0);
+    expect(retries()).toEqual([{ threadId: "thr_owner", turnRequestId: "creq_thr_owner", sendAt: NOW + 95_000 + 30_000, reason: "Antigravity Gemini quota resets at 12:01 UTC" }]);
+  });
+
+  it("waits up to quotaHandoffAfterMinutes counted from the failure, whenever the listeners run", async () => {
+    const atLimit = host({ threads: { thr_owner: OWNER }, errors: { thr_owner: { message: poolOut(inMinutes(15)) } } });
+    await atLimit.fail("thr_owner");
+    expect([atLimit.spawns().length, atLimit.retries().length]).toEqual([0, 1]);
+
+    // Failed 10 minutes ago with the reset 16 minutes after the failure: a long pause, though only 6 minutes are left now.
+    const late = host({ threads: { thr_owner: OWNER }, errors: { thr_owner: { message: poolOut(inMinutes(6)), at: NOW - 10 * MIN } } });
+    await late.fail("thr_owner");
+    expect([late.spawns().length, late.retries().length]).toEqual([1, 0]);
+
+    const raised = host({ settings: { quotaHandoffAfterMinutes: 30 }, threads: { thr_owner: OWNER }, errors });
+    await raised.fail("thr_owner");
+    expect([raised.spawns().length, raised.retries().length]).toEqual([0, 1]);
+
+    const atOnce = host({ settings: { quotaHandoffAfterMinutes: 0 }, threads: { thr_owner: OWNER }, errors: { thr_owner: { message: poolOut(inMinutes(2)) } } });
+    await atOnce.fail("thr_owner");
+    expect([atOnce.spawns().length, atOnce.retries().length]).toEqual([1, 0]);
+  });
+
+  it("hands off once when the fourth retry fails on another short pause, whichever announcement lands first", async () => {
+    for (const together of [false, true]) {
+      const { fail, retries, spawns } = host({ threads: { thr_owner: OWNER }, errors: { thr_owner: { message: poolOut(inMinutes(3)) } }, listDelayMs: 5 });
+      expect(await fail("thr_owner", { attemptNumber: 5, together })).toEqual([]);
+      expect(retries()).toEqual([]);
+      expect(spawns()).toHaveLength(1);
+    }
   });
 
   it("waits for the reset instead when the hand-off is off", async () => {

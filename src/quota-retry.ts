@@ -3,11 +3,12 @@
 // workflow threads failed on a 5h quota pause or a transient Google error. This listener reads the failure text the pool
 // and agy leave instead and queues the same durable retry provider-retry would (`bb.sdk.threads.retry`): bb keeps the row
 // across restarts, the Workflows plugin keeps waiting on a worker that has one, and core refuses a second row for the same
-// turn. The owner's 25.11 decision still holds: a visible top-level thread whose whole pool is out hands off to another
-// provider at once (`quota-handoff.ts`), so a pool exhaustion there is left to the hand-off.
+// turn. A visible top-level thread whose whole pool is out hands off to another provider (`quota-handoff.ts`, the owner's
+// 25.11 decision), except for a short pause: since 07.12 it waits for that reset here, as a child does, and is handed off
+// only when its retries run out.
 import type { BbPluginApi, PluginThreadEventPayloads, PluginTurnFailedEvent } from "@get-bb/plugin-sdk";
 import { ANTIGRAVITY } from "./identity.ts";
-import { isOwnerThread, parsePoolExhaustion, type PoolExhaustion } from "./quota-handoff.ts";
+import { isOwnerThread, parsePoolExhaustion, waitsForReset, type PoolExhaustion } from "./quota-handoff.ts";
 
 type Thread = PluginThreadEventPayloads["thread.failed"]["thread"];
 type ErrorInfo = PluginTurnFailedEvent["errorInfo"];
@@ -30,7 +31,9 @@ export type DeclineReason =
 
 export type RetryDecision =
   | { readonly kind: "retry"; readonly sendAt: number; readonly reason: string }
-  | { readonly kind: "decline"; readonly reason: DeclineReason };
+  | { readonly kind: "decline"; readonly reason: DeclineReason }
+  /** A thread the owner works in waited out short pauses until its retries ran out: hand it off after all. */
+  | { readonly kind: "hand-off" };
 
 /** A refusal retrying cannot fix: sign-in, region, plan, a missing agy, a broken proxy file or an unknown model. */
 const PERMANENT =
@@ -79,6 +82,10 @@ export type RetryInput = {
   /** Which attempt just failed: 1 is the original turn. */
   readonly attemptNumber: number;
   readonly quotaHandoffEnabled: boolean;
+  /** A thread the owner works in waits for a reset at most this many minutes after its failure; 0 hands it off at once. */
+  readonly handoffAfterMinutes: number;
+  /** When the failure was recorded; the hand-off listener measures the same pause from it. */
+  readonly failedAtMs: number;
   /** A pool exhaustion whose reset is farther away fails at once, so the parent can fall back instead of waiting. */
   readonly maxQuotaWaitMs: number;
   readonly nowMs: number;
@@ -90,6 +97,11 @@ export function decideAntigravityRetry(input: RetryInput): RetryDecision {
   const { thread, failure, attemptNumber, nowMs, random } = input;
   if (thread.providerId !== ANTIGRAVITY.providerId) return { kind: "decline", reason: "not-antigravity" };
   if (nativeRetryOwns(input.errorInfo)) return { kind: "decline", reason: "native-provider-retry" };
+  if (failure.kind === "pool-exhausted" && input.quotaHandoffEnabled && isOwnerThread(thread)) {
+    if (!waitsForReset(failure.exhaustion, input.failedAtMs, input.handoffAfterMinutes)) return { kind: "decline", reason: "delegated-to-handoff" };
+    if (attemptNumber >= MAX_ATTEMPT) return { kind: "hand-off" };
+    return afterReset(failure.exhaustion, Date.parse(failure.exhaustion.resetsAt ?? ""), nowMs, random);
+  }
   if (attemptNumber >= MAX_ATTEMPT) return { kind: "decline", reason: "attempts-exhausted" };
   switch (failure.kind) {
     case "non-retryable":
@@ -99,23 +111,32 @@ export function decideAntigravityRetry(input: RetryInput): RetryDecision {
       return { kind: "retry", sendAt: nowMs + step + Math.floor(random * step), reason: `Antigravity: ${failure.label} (retry ${attemptNumber} of ${MAX_ATTEMPT - 1})` };
     }
     case "pool-exhausted": {
-      if (input.quotaHandoffEnabled && isOwnerThread(thread)) return { kind: "decline", reason: "delegated-to-handoff" };
       if (input.maxQuotaWaitMs <= 0) return { kind: "decline", reason: "quota-retry-disabled" };
       const resetsAtMs = failure.exhaustion.resetsAt === null ? Number.NaN : Date.parse(failure.exhaustion.resetsAt);
       if (Number.isNaN(resetsAtMs)) return { kind: "decline", reason: "reset-unknown" };
       if (resetsAtMs - nowMs > input.maxQuotaWaitMs) return { kind: "decline", reason: "beyond-maximum-wait" };
-      const quota = failure.exhaustion.family === null ? "quota" : `${failure.exhaustion.family} quota`;
-      const at = new Date(resetsAtMs).toISOString().slice(11, 16);
-      return {
-        kind: "retry",
-        sendAt: Math.max(resetsAtMs, nowMs) + 15_000 + Math.floor(random * 30_000),
-        reason: `Antigravity ${quota} resets at ${at} UTC`,
-      };
+      return afterReset(failure.exhaustion, resetsAtMs, nowMs, random);
     }
   }
 }
 
-export function registerQuotaRetry(bb: BbPluginApi, handoff: { get(): Promise<{ quotaHandoff: boolean }> }): void {
+/** 15-45 s after the reset, spread so threads that failed together do not all come back in the same second. */
+function afterReset(exhaustion: PoolExhaustion, resetsAtMs: number, nowMs: number, random: number): RetryDecision {
+  const quota = exhaustion.family === null ? "quota" : `${exhaustion.family} quota`;
+  const at = new Date(resetsAtMs).toISOString().slice(11, 16);
+  return {
+    kind: "retry",
+    sendAt: Math.max(resetsAtMs, nowMs) + 15_000 + Math.floor(random * 30_000),
+    reason: `Antigravity ${quota} resets at ${at} UTC`,
+  };
+}
+
+type Handoff = {
+  get(): Promise<{ quotaHandoff: boolean; quotaHandoffAfterMinutes: number }>;
+  handOff(thread: Thread): Promise<void>;
+};
+
+export function registerQuotaRetry(bb: BbPluginApi, handoff: Handoff): void {
   const settings = bb.settings.define({
     quotaRetryMaxWaitMinutes: {
       type: "number",
@@ -143,7 +164,8 @@ export function registerQuotaRetry(bb: BbPluginApi, handoff: { get(): Promise<{ 
         settings.get(),
         handoff.get(),
       ]);
-      const data = (latest === undefined || latest.type === "client/turn/requested" ? {} : latest.data) as { message?: unknown; detail?: unknown };
+      const failed = latest === undefined || latest.type === "client/turn/requested" ? null : latest;
+      const data = (failed?.data ?? {}) as { message?: unknown; detail?: unknown };
       const text = [data.message, data.detail].filter((part) => typeof part === "string").join("\n");
       const decision = decideAntigravityRetry({
         thread,
@@ -151,10 +173,17 @@ export function registerQuotaRetry(bb: BbPluginApi, handoff: { get(): Promise<{ 
         errorInfo: event.errorInfo,
         attemptNumber: event.attemptNumber,
         quotaHandoffEnabled: handoffConfig.quotaHandoff,
+        handoffAfterMinutes: handoffConfig.quotaHandoffAfterMinutes,
+        failedAtMs: failed?.createdAt ?? Date.now(),
         maxQuotaWaitMs: retryConfig.quotaRetryMaxWaitMinutes * 60_000,
         nowMs: Date.now(),
         random: Math.random(),
       });
+      if (decision.kind === "hand-off") {
+        bb.log.info(`Antigravity retries for ${threadId} ran out on short quota pauses; handing it off.`);
+        await handoff.handOff(thread);
+        return;
+      }
       if (decision.kind === "decline") {
         if (decision.reason !== "not-antigravity") bb.log.info(`No Antigravity retry for ${threadId}: ${decision.reason}.`);
         return;
