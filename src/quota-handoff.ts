@@ -109,19 +109,12 @@ function continuationInput(thread: ThreadResponse, exhaustion: PoolExhaustion) {
 type SendInput = Parameters<BbPluginApi["sdk"]["threads"]["send"]>[0]["input"];
 
 /**
- * Settles a later exhaustion failure inside the episode `record` names, and answers whether it did. It did when the
- * source has completed no turn since the hand-off and the successor is live: the failed turn's request goes to the
- * successor, or is dropped when the successor sent it. Anything else, a failed send included, leaves it to a new
- * successor.
+ * The successor of the episode `record` names while that episode is live: the source has completed no turn since the
+ * recorded failure and the successor is not archived. Null otherwise, and when the reads fail.
  */
-async function forwardToSuccessor(
-  bb: BbPluginApi,
-  thread: ThreadResponse,
-  record: HandoffRecord,
-  failure: { readonly id: string; readonly seq: number },
-): Promise<boolean> {
-  const { successorThreadId } = record;
-  if (successorThreadId === null) return false;
+async function liveSuccessor(bb: BbPluginApi, thread: ThreadResponse, record: HandoffRecord | null): Promise<string | null> {
+  const successorThreadId = record?.successorThreadId ?? null;
+  if (record === null || successorThreadId === null) return null;
   try {
     // Every turn since the recorded failure failed, or a new successor would have been recorded, so the walk back to it
     // is a few rows. A recorded failure past the window counts as an old episode.
@@ -134,8 +127,27 @@ async function forwardToSuccessor(
     const handled = recent.findIndex((event) => event.id === record.failureEventId);
     const completed = (event: (typeof recent)[number]) =>
       event.type === "turn/completed" && (event.data as { status?: unknown }).status === "completed";
-    if (handled === -1 || recent.slice(0, handled).some(completed)) return false;
-    if ((await bb.sdk.threads.get({ threadId: successorThreadId })).archivedAt !== null) return false;
+    if (handled === -1 || recent.slice(0, handled).some(completed)) return null;
+    if ((await bb.sdk.threads.get({ threadId: successorThreadId })).archivedAt !== null) return null;
+    return successorThreadId;
+  } catch (error) {
+    bb.log.warn(`Could not read the hand-off episode of ${thread.id}: ${(error as Error).message}`);
+    return null;
+  }
+}
+
+/**
+ * Settles a later exhaustion failure inside a live episode, and answers whether it did: the failed turn's request goes
+ * to the successor, or is dropped when the successor sent it. A failed send leaves it to a new successor.
+ */
+async function forwardToSuccessor(
+  bb: BbPluginApi,
+  thread: ThreadResponse,
+  record: HandoffRecord,
+  successorThreadId: string,
+  failure: { readonly id: string; readonly seq: number },
+): Promise<boolean> {
+  try {
     const [request] = await bb.sdk.threads.events.list({
       threadId: thread.id,
       beforeSeq: String(failure.seq),
@@ -192,7 +204,7 @@ async function announce(bb: BbPluginApi, thread: ThreadResponse, exhaustion: Poo
 
 /**
  * Returns the settings and the hand-off itself: the retry listener reads the `quotaHandoff` switch and the short-pause
- * limit, leaves longer pauses to this listener, and hands off a short one whose retries ran out.
+ * limit, leaves longer pauses and live episodes to this listener, and hands off a short one whose retries ran out.
  */
 export function registerQuotaHandoff(bb: BbPluginApi) {
   const settings = bb.settings.define({
@@ -242,10 +254,13 @@ export function registerQuotaHandoff(bb: BbPluginApi) {
     const data = failure.data as { message?: unknown; detail?: unknown };
     const exhaustion = parsePoolExhaustion([data.message, data.detail].filter((part) => typeof part === "string").join("\n"));
     if (exhaustion === null) return;
-    if (shortPauseWaits && waitsForReset(exhaustion, failure.createdAt, config.quotaHandoffAfterMinutes)) return;
     const record = readRecord(await bb.sdk.threads.getPluginMetadata({ threadId: thread.id }));
     if (record?.failureEventId === failure.id) return;
-    if (record !== null && (await forwardToSuccessor(bb, thread, record, failure))) return;
+    // A live successor takes every later failure of its episode, a short pause too: waking the source at the reset would
+    // put two threads on one task.
+    const successorThreadId = await liveSuccessor(bb, thread, record);
+    if (record !== null && successorThreadId !== null && (await forwardToSuccessor(bb, thread, record, successorThreadId, failure))) return;
+    if (shortPauseWaits && successorThreadId === null && waitsForReset(exhaustion, failure.createdAt, config.quotaHandoffAfterMinutes)) return;
     // Claim the failure before spawning: a crash between the two loses one hand-off rather than doubling it.
     await bb.sdk.threads.updatePluginMetadata({
       threadId: thread.id,
@@ -283,6 +298,9 @@ export function registerQuotaHandoff(bb: BbPluginApi) {
   });
   return {
     get: () => settings.get(),
+    /** Whether a hand-off episode of this thread is live, so its failures go to the successor rather than a retry. */
+    hasLiveSuccessor: async (thread: ThreadResponse) =>
+      (await liveSuccessor(bb, thread, readRecord(await bb.sdk.threads.getPluginMetadata({ threadId: thread.id })))) !== null,
     /** Hands off a failure whose short pause the retry listener stopped waiting for. */
     handOff: (thread: ThreadResponse) => settle(thread, false),
   };

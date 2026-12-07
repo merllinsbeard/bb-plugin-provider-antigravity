@@ -86,6 +86,8 @@ export type RetryInput = {
   readonly handoffAfterMinutes: number;
   /** When the failure was recorded; the hand-off listener measures the same pause from it. */
   readonly failedAtMs: number;
+  /** The thread already handed off this exhaustion and its successor is live, so the hand-off forwards the failure. */
+  readonly inHandoffEpisode: boolean;
   /** A pool exhaustion whose reset is farther away fails at once, so the parent can fall back instead of waiting. */
   readonly maxQuotaWaitMs: number;
   readonly nowMs: number;
@@ -98,7 +100,9 @@ export function decideAntigravityRetry(input: RetryInput): RetryDecision {
   if (thread.providerId !== ANTIGRAVITY.providerId) return { kind: "decline", reason: "not-antigravity" };
   if (nativeRetryOwns(input.errorInfo)) return { kind: "decline", reason: "native-provider-retry" };
   if (failure.kind === "pool-exhausted" && input.quotaHandoffEnabled && isOwnerThread(thread)) {
-    if (!waitsForReset(failure.exhaustion, input.failedAtMs, input.handoffAfterMinutes)) return { kind: "decline", reason: "delegated-to-handoff" };
+    if (input.inHandoffEpisode || !waitsForReset(failure.exhaustion, input.failedAtMs, input.handoffAfterMinutes)) {
+      return { kind: "decline", reason: "delegated-to-handoff" };
+    }
     if (attemptNumber >= MAX_ATTEMPT) return { kind: "hand-off" };
     return afterReset(failure.exhaustion, Date.parse(failure.exhaustion.resetsAt ?? ""), nowMs, random);
   }
@@ -133,6 +137,7 @@ function afterReset(exhaustion: PoolExhaustion, resetsAtMs: number, nowMs: numbe
 
 type Handoff = {
   get(): Promise<{ quotaHandoff: boolean; quotaHandoffAfterMinutes: number }>;
+  hasLiveSuccessor(thread: Thread): Promise<boolean>;
   handOff(thread: Thread): Promise<void>;
 };
 
@@ -167,14 +172,19 @@ export function registerQuotaRetry(bb: BbPluginApi, handoff: Handoff): void {
       const failed = latest === undefined || latest.type === "client/turn/requested" ? null : latest;
       const data = (failed?.data ?? {}) as { message?: unknown; detail?: unknown };
       const text = [data.message, data.detail].filter((part) => typeof part === "string").join("\n");
+      const failure = classifyFailure(text);
+      // One more read, only for an owner thread's pool exhaustion: whether a successor already took this episode.
+      const inHandoffEpisode =
+        failure.kind === "pool-exhausted" && handoffConfig.quotaHandoff && isOwnerThread(thread) && (await handoff.hasLiveSuccessor(thread));
       const decision = decideAntigravityRetry({
         thread,
-        failure: classifyFailure(text),
+        failure,
         errorInfo: event.errorInfo,
         attemptNumber: event.attemptNumber,
         quotaHandoffEnabled: handoffConfig.quotaHandoff,
         handoffAfterMinutes: handoffConfig.quotaHandoffAfterMinutes,
         failedAtMs: failed?.createdAt ?? Date.now(),
+        inHandoffEpisode,
         maxQuotaWaitMs: retryConfig.quotaRetryMaxWaitMinutes * 60_000,
         nowMs: Date.now(),
         random: Math.random(),
@@ -194,7 +204,7 @@ export function registerQuotaRetry(bb: BbPluginApi, handoff: Handoff): void {
       // A row already queued (here or by provider-retry), or a thread archived or answered since: nothing left to do.
       const code = (error as { code?: unknown }).code;
       if (code === "retry_already_queued") bb.log.info(`Antigravity retry for ${threadId} was already queued.`);
-      else bb.log.warn(`Could not schedule an Antigravity retry for ${threadId}: ${(error as Error).message}`);
+      else bb.log.warn(`Could not schedule an Antigravity retry or hand-off for ${threadId}: ${(error as Error).message}`);
     } finally {
       inFlight.delete(threadId);
     }

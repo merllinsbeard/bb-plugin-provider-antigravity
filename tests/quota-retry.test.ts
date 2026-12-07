@@ -20,15 +20,30 @@ type Setup = {
   retry?: (args: unknown) => Promise<unknown>;
   /** A slow event log, so the two listeners of one failure overlap. */
   listDelayMs?: number;
+  /** A thread's whole event log, oldest first, for cases one error cannot describe; rows default to `createdAt` now. */
+  logs?: Record<string, Row[]>;
+  /** Plugin metadata a thread already carries, such as an earlier hand-off. */
+  metadata?: Record<string, Record<string, unknown>>;
 };
+type Row = { id: string; type: string; createdAt?: number; data?: Record<string, unknown> };
 
 const CHILD: Thread = { parentThreadId: "thr_parent" };
 const WORKER: Thread = { parentThreadId: "thr_origin", visibility: "hidden", originPluginId: "workflows" };
 const OWNER: Thread = {};
 
 /** Both quota listeners on one fake host, wired the way `server.ts` wires them. */
-function host({ settings = {}, threads, errors = {}, retry = async () => ({ delivery: "queued" }), listDelayMs = 0 }: Setup) {
-  const metadata = new Map<string, Record<string, unknown>>();
+function host({ settings = {}, threads, errors = {}, retry = async () => ({ delivery: "queued" }), listDelayMs = 0, logs = {}, metadata: preset = {} }: Setup) {
+  const metadata = new Map<string, Record<string, unknown>>(Object.entries(preset));
+  const log = (threadId: string): Row[] => {
+    if (logs[threadId] !== undefined) return logs[threadId];
+    const error = errors[threadId];
+    return [
+      { id: `req_${threadId}`, type: "client/turn/requested" },
+      ...(error === undefined
+        ? []
+        : [{ id: `evt_${threadId}`, createdAt: error.at, type: error.type ?? "provider/error", data: { message: error.message, detail: error.detail } }]),
+    ];
+  };
   let spawned = 0;
   const { bb, harness } = createFakePluginHost({
     pluginId: "provider-antigravity",
@@ -41,16 +56,15 @@ function host({ settings = {}, threads, errors = {}, retry = async () => ({ deli
           return makeThreadResponse({ id: threadId, providerId: "antigravity", visibility: "visible", projectId: "proj_p", environmentId: "env_e", ...thread });
         },
         events: {
-          list: async ({ threadId, order }: { threadId: string; order?: string }) => {
+          // Like bb: oldest first unless `order: "desc"`, filtered by `types` and `beforeSeq`, cut to `limit`.
+          list: async ({ threadId, types, order, limit, beforeSeq }: { threadId: string; types?: string[]; order?: string; limit?: string; beforeSeq?: string }) => {
             if (listDelayMs > 0) await new Promise((resolve) => setTimeout(resolve, listDelayMs));
-            const error = errors[threadId];
-            const rows = [
-              { id: `req_${threadId}`, seq: 1, type: "client/turn/requested", data: {} },
-              ...(error === undefined
-                ? []
-                : [{ id: `evt_${threadId}`, seq: 2, createdAt: error.at ?? NOW, type: error.type ?? "provider/error", data: { message: error.message, detail: error.detail } }]),
-            ];
-            return order === "desc" ? rows.reverse().slice(0, 1) : rows;
+            const rows = log(threadId)
+              .map((row, index) => ({ ...row, seq: index + 1, createdAt: row.createdAt ?? NOW, data: row.data ?? {} }))
+              .filter((row) => beforeSeq === undefined || row.seq < Number(beforeSeq))
+              .filter((row) => types === undefined || types.includes(row.type));
+            if (order === "desc") rows.reverse();
+            return limit === undefined ? rows : rows.slice(0, Number(limit));
           },
         },
         retry,
@@ -61,6 +75,7 @@ function host({ settings = {}, threads, errors = {}, retry = async () => ({ deli
         },
         defaultExecutionOptions: async () => null,
         spawn: async () => ({ id: `thr_next${++spawned}` }),
+        send: async () => ({ ok: true, delivery: "queued" }),
       },
       plugins: { callRpc: async () => ({ ok: true, channels: ["mobile"] }) },
     } as never,
@@ -91,7 +106,8 @@ function host({ settings = {}, threads, errors = {}, retry = async () => ({ deli
   };
   const retries = () => harness.inspection.sdk.callsTo("threads.retry").map(([args]) => args as { threadId: string; turnRequestId: string; sendAt: number; reason: string });
   const spawns = () => harness.inspection.sdk.callsTo("threads.spawn");
-  return { fail, retries, spawns };
+  const sends = () => harness.inspection.sdk.callsTo("threads.send").map(([args]) => args as { threadId: string; input: unknown });
+  return { fail, retries, spawns, sends };
 }
 
 let random = 0.5;
@@ -215,6 +231,31 @@ describe("a visible top-level thread whose pool is out", () => {
       expect(await fail("thr_owner", { attemptNumber: 5, together })).toEqual([]);
       expect(retries()).toEqual([]);
       expect(spawns()).toHaveLength(1);
+    }
+  });
+
+  it("sends a short pause inside a live hand-off episode to the successor instead of waking the thread at the reset", async () => {
+    const reset = inMinutes(10);
+    const pool = { message: "Provider error", detail: poolOut(reset) };
+    const episode: Row[] = [
+      { id: "req_1", type: "client/turn/requested", data: { input: [{ type: "text", text: "the task" }] } },
+      { id: "evt_1", type: "provider/error", createdAt: NOW - 50 * MIN, data: pool },
+      { id: "done_1", type: "turn/completed", data: { status: "failed" } },
+      { id: "req_2", type: "client/turn/requested", data: { input: [{ type: "text", text: "a child finished" }] } },
+      { id: "evt_2", type: "provider/error", data: pool },
+    ];
+    for (const together of [false, true]) {
+      const { fail, retries, spawns, sends } = host({
+        threads: { thr_owner: OWNER, thr_succ: OWNER },
+        logs: { thr_owner: episode },
+        metadata: { thr_owner: { quotaHandoff: { failureEventId: "evt_1", successorThreadId: "thr_succ" } } },
+        listDelayMs: together ? 5 : 0,
+      });
+      expect(await fail("thr_owner", { together })).toEqual([]);
+      expect(retries()).toEqual([]);
+      expect(spawns()).toHaveLength(0);
+      expect(sends().map((send) => send.threadId)).toEqual(["thr_succ"]);
+      expect(JSON.stringify(sends()[0]?.input)).toContain("a child finished");
     }
   });
 
