@@ -5,6 +5,9 @@ import { registerQuotaHandoff, parsePoolExhaustion } from "../src/quota-handoff.
 const POOL_OUT =
   'agy-pool: every Antigravity account is out of Claude/GPT quota. The nearest reset is 2026-11-25T15:02:36.133Z (account "acc5").';
 
+/** Three hours before the reset in POOL_OUT: a long pause, which the hand-off owns. */
+const FAILED_AT = Date.parse("2026-11-25T12:02:36.133Z");
+
 type Row = { id: string; type: string; data?: Record<string, unknown> };
 type Failure = { id: string; message: string; detail?: string; type?: "system/error" | "provider/error" };
 type Setup = {
@@ -43,7 +46,7 @@ function host({ settings = {}, errors = {}, logs = {}, notify = async () => ({ o
           // Like bb: oldest first unless `order: "desc"`, filtered by `types`, cut to `limit`.
           list: async ({ threadId, types, order, limit, afterSeq }: { threadId: string; types?: string[]; order?: string; limit?: string; afterSeq?: string }) => {
             const rows = log(threadId)
-              .map((row, index) => ({ ...row, seq: index + 1, data: row.data ?? {} }))
+              .map((row, index) => ({ ...row, seq: index + 1, createdAt: FAILED_AT, data: row.data ?? {} }))
               .filter((row) => afterSeq === undefined || row.seq > Number(afterSeq))
               .filter((row) => types === undefined || types.includes(row.type));
             if (order === "desc") rows.reverse();
