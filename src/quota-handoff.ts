@@ -175,7 +175,8 @@ async function liveSuccessor(bb: BbPluginApi, thread: ThreadResponse, record: Ha
 
 /**
  * Settles a later exhaustion failure inside a live episode, and answers whether it did: the failed turn's request goes
- * to the successor, or is dropped when the successor sent it. A failed send leaves it to a new successor.
+ * to the successor, or is dropped when the successor sent it. A failed send leaves it to a new successor; a failed read
+ * or claim throws, since the live successor may still take it at the next announcement.
  */
 async function forwardToSuccessor(
   bb: BbPluginApi,
@@ -183,19 +184,19 @@ async function forwardToSuccessor(
   successorThreadId: string,
   failure: { readonly id: string; readonly seq: number },
 ): Promise<boolean> {
+  const [request] = await bb.sdk.threads.events.list({
+    threadId: thread.id,
+    beforeSeq: String(failure.seq),
+    order: "desc",
+    limit: "1",
+    types: ["client/turn/requested"],
+  });
+  const { input, senderThreadId } = (request?.data ?? {}) as { input?: SendInput; senderThreadId?: string | null };
+  // Claim the failure before sending, as before spawning: a crash in between loses one message rather than doubling it.
+  await bb.sdk.threads.updatePluginMetadata({ threadId: thread.id, set: { [RECORD_KEY]: { failureEventId: failure.id, successorThreadId } } });
+  if (senderThreadId === successorThreadId) return true;
+  if (!Array.isArray(input)) return false;
   try {
-    const [request] = await bb.sdk.threads.events.list({
-      threadId: thread.id,
-      beforeSeq: String(failure.seq),
-      order: "desc",
-      limit: "1",
-      types: ["client/turn/requested"],
-    });
-    const { input, senderThreadId } = (request?.data ?? {}) as { input?: SendInput; senderThreadId?: string | null };
-    // Claim the failure before sending, as before spawning: a crash in between loses one message rather than doubling it.
-    await bb.sdk.threads.updatePluginMetadata({ threadId: thread.id, set: { [RECORD_KEY]: { failureEventId: failure.id, successorThreadId } } });
-    if (senderThreadId === successorThreadId) return true;
-    if (!Array.isArray(input)) return false;
     await bb.sdk.threads.send({
       threadId: successorThreadId,
       mode: "queue-if-active",
@@ -204,12 +205,12 @@ async function forwardToSuccessor(
         ...input,
       ],
     });
-    bb.log.info(`Thread ${thread.id} is still out of Antigravity quota; forwarded its failed turn to ${successorThreadId}.`);
-    return true;
   } catch (error) {
     bb.log.warn(`Could not forward the failed turn of ${thread.id} to ${successorThreadId}: ${(error as Error).message}`);
     return false;
   }
+  bb.log.info(`Thread ${thread.id} is still out of Antigravity quota; forwarded its failed turn to ${successorThreadId}.`);
+  return true;
 }
 
 async function movePinAndSettle(bb: BbPluginApi, thread: ThreadResponse, successorId: string): Promise<void> {
