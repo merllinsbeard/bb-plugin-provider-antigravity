@@ -176,6 +176,20 @@ async function forwardToSuccessor(
   }
 }
 
+async function movePinAndSettle(bb: BbPluginApi, thread: ThreadResponse, successorId: string): Promise<void> {
+  try {
+    if (thread.pinnedAt !== null) await bb.sdk.threads.pin({ threadId: successorId });
+    await bb.sdk.plugins.callRpc({
+      pluginId: "bb-sidebar",
+      method: "settle",
+      input: { threadId: thread.id },
+      outputSchema: z.object({ ok: z.literal(true) }),
+    });
+  } catch (error) {
+    bb.log.warn(`Could not settle ${thread.id} after its hand-off to ${successorId}: ${(error as Error).message}`);
+  }
+}
+
 /**
  * bb's own error notification opens the failed thread, which shows only the pool's error. On 25.11 the owner read it
  * there and started the same task by hand next to the running successor, so a second notification opens the successor.
@@ -212,7 +226,7 @@ export function registerQuotaHandoff(bb: BbPluginApi) {
       type: "boolean",
       label: "Hand off when the pool is out of quota",
       description:
-        "When every Antigravity account is out of quota, a visible top-level thread continues in a new thread on the provider below.",
+        "When every Antigravity account is out of quota, a visible top-level thread continues in a new thread on the provider below, and the stuck one moves to Settled.",
       default: true,
     },
     quotaHandoffAfterMinutes: {
@@ -259,7 +273,10 @@ export function registerQuotaHandoff(bb: BbPluginApi) {
     // A live successor takes every later failure of its episode, a short pause too: waking the source at the reset would
     // put two threads on one task.
     const successorThreadId = await liveSuccessor(bb, thread, record);
-    if (record !== null && successorThreadId !== null && (await forwardToSuccessor(bb, thread, record, successorThreadId, failure))) return;
+    if (record !== null && successorThreadId !== null && (await forwardToSuccessor(bb, thread, record, successorThreadId, failure))) {
+      await movePinAndSettle(bb, thread, successorThreadId);
+      return;
+    }
     if (shortPauseWaits && successorThreadId === null && waitsForReset(exhaustion, failure.createdAt, config.quotaHandoffAfterMinutes)) return;
     // Claim the failure before spawning: a crash between the two loses one hand-off rather than doubling it.
     await bb.sdk.threads.updatePluginMetadata({
@@ -291,6 +308,7 @@ export function registerQuotaHandoff(bb: BbPluginApi) {
     });
     bb.log.info(`Thread ${thread.id} ran out of Antigravity quota; continued in ${successor.id}.`);
     await announce(bb, thread, exhaustion, successor.id);
+    await movePinAndSettle(bb, thread, successor.id);
   }
 
   bb.events.on("thread.failed", async ({ thread }) => {
