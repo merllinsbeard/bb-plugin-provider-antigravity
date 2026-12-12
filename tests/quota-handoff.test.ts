@@ -18,14 +18,23 @@ type Setup = {
   logs?: Record<string, Row[]>;
   /** What the push-notifications plugin does with a notification; it answers ok by default. */
   notify?: (input: unknown) => Promise<unknown>;
+  sidebar?: (input: unknown) => Promise<unknown>;
 };
 
 /** A plugin host whose thread metadata lives in a map the test owns, so it survives a plugin reload like bb's does. */
-function host({ settings = {}, errors = {}, logs = {}, notify = async () => ({ ok: true, channels: ["mobile"] }) }: Setup = {}) {
+function host({
+  settings = {},
+  errors = {},
+  logs = {},
+  notify = async () => ({ ok: true, channels: ["mobile"] }),
+  sidebar = async () => ({ ok: true }),
+}: Setup = {}) {
   const metadata = new Map<string, Record<string, unknown>>();
   /** Threads the owner archived. */
   const archived = new Set<string>();
   const notifications: { pluginId: string; method: string; input: any }[] = [];
+  const settled: string[] = [];
+  const pinned: string[] = [];
   let spawned = 0;
   const log = (threadId: string): Row[] => {
     if (logs[threadId] !== undefined) return logs[threadId];
@@ -63,9 +72,17 @@ function host({ settings = {}, errors = {}, logs = {}, notify = async () => ({ o
         spawn: async () => ({ id: `thr_next${++spawned}` }),
         send: async () => ({ ok: true, delivery: "sent" }),
         get: async ({ threadId }: { threadId: string }) => makeThreadResponse({ id: threadId, archivedAt: archived.has(threadId) ? 1 : null }),
+        pin: async ({ threadId }: { threadId: string }) => {
+          pinned.push(threadId);
+          return { ok: true };
+        },
       },
       plugins: {
         callRpc: async ({ pluginId, method, input }: { pluginId: string; method: string; input: unknown }) => {
+          if (pluginId === "bb-sidebar" && method === "settle") {
+            settled.push((input as { threadId: string }).threadId);
+            return sidebar(input);
+          }
           notifications.push({ pluginId, method, input });
           return notify(input);
         },
@@ -80,7 +97,7 @@ function host({ settings = {}, errors = {}, logs = {}, notify = async () => ({ o
     });
   const spawns = () => harness.inspection.sdk.callsTo("threads.spawn").map(([args]) => args as any);
   const sends = () => harness.inspection.sdk.callsTo("threads.send").map(([args]) => args as any);
-  return { bb, harness, fail, spawns, sends, metadata, notifications, archived };
+  return { bb, harness, fail, spawns, sends, metadata, notifications, settled, pinned, archived };
 }
 
 describe("parsePoolExhaustion", () => {
@@ -141,6 +158,30 @@ describe("quota hand-off", () => {
     expect(await fail({ id: "thr_src", title: null })).toEqual({ errors: [] });
     expect(spawns()).toHaveLength(1);
     expect(spawns()[0]).not.toHaveProperty("title");
+    expect(metadata.get("thr_src")).toEqual({ quotaHandoff: { failureEventId: "evt_1", successorThreadId: "thr_next1" } });
+  });
+
+  it("files the stuck thread in Settled once the successor has the task", async () => {
+    const { fail, settled, pinned } = host({ errors });
+    await fail({ id: "thr_src" });
+    expect(settled).toEqual(["thr_src"]);
+    expect(pinned).toEqual([]);
+  });
+
+  it("moves a pin to the successor, since settling unpins the stuck thread", async () => {
+    const { fail, pinned } = host({ errors });
+    await fail({ id: "thr_src", pinnedAt: 1 });
+    expect(pinned).toEqual(["thr_next1"]);
+  });
+
+  it("keeps the hand-off when the sidebar cannot settle the thread", async () => {
+    const { fail, spawns, metadata, notifications } = host({
+      errors,
+      sidebar: async () => Promise.reject(new Error("Cannot settle while a child is working or waiting for input")),
+    });
+    expect(await fail({ id: "thr_src" })).toEqual({ errors: [] });
+    expect(spawns()).toHaveLength(1);
+    expect(notifications).toHaveLength(1);
     expect(metadata.get("thr_src")).toEqual({ quotaHandoff: { failureEventId: "evt_1", successorThreadId: "thr_next1" } });
   });
 
@@ -236,6 +277,15 @@ describe("quota hand-off", () => {
     expect(metadata.get("thr_src")).toMatchObject({ quotaHandoff: { failureEventId: "evt_3", successorThreadId: "thr_next1" } });
   });
 
+  it("files the source in Settled again after each forwarded failure", async () => {
+    const log = failedTurn(1);
+    const { fail, settled } = host({ logs: { thr_src: log } });
+    await fail({ id: "thr_src" });
+    log.push(...failedTurn(2, { source: "tell", initiator: "user" }));
+    await fail({ id: "thr_src" });
+    expect(settled).toEqual(["thr_src", "thr_src"]);
+  });
+
   it("starts a new successor when the thread completed a turn after the hand-off", async () => {
     const log = failedTurn(1);
     const { fail, spawns, sends } = host({ logs: { thr_src: log } });
@@ -275,5 +325,6 @@ describe("quota hand-off", () => {
     const off = host({ errors, settings: { quotaHandoff: false } });
     await off.fail({ id: "thr_src" });
     expect(off.spawns()).toHaveLength(0);
+    expect(off.settled).toEqual([]);
   });
 });
