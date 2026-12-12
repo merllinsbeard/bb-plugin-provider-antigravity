@@ -13,9 +13,10 @@
 // child notices, the owner's or an agent's message) is forwarded to that
 // successor, queued behind its running turn, instead of starting another one;
 // on 26.11 three successors took the same work within three minutes. A turn the
-// successor itself asked for is dropped. An archived successor, a completed turn
-// since the hand-off, or a failed send starts a new successor.
-import type { BbPluginApi, PluginThreadEventPayloads } from "@get-bb/plugin-sdk";
+// successor itself asked for is dropped. An archived or deleted successor, a
+// completed turn since the hand-off, or a failed send starts a new successor. A
+// read that fails says nothing about the successor, so it starts none.
+import { experimental_BbHttpError as BbHttpError, type BbPluginApi, type PluginThreadEventPayloads } from "@get-bb/plugin-sdk";
 import { z } from "zod";
 import { ANTIGRAVITY } from "./identity.ts";
 
@@ -66,6 +67,12 @@ const RECORD_KEY = "quotaHandoff";
 
 type HandoffRecord = { readonly failureEventId: string; readonly successorThreadId: string | null };
 
+/**
+ * The plugin-metadata key a successor is created with, in the same transaction as the thread: the source and the failure
+ * it continues. A successor whose id never reached the source's record is found by it instead of being started twice.
+ */
+const SUCCESSOR_KEY = "quotaHandoffOf";
+
 function readRecord(metadata: Record<string, unknown>): HandoffRecord | null {
   const value = metadata[RECORD_KEY];
   if (value === null || typeof value !== "object" || Array.isArray(value)) return null;
@@ -108,13 +115,37 @@ function continuationInput(thread: ThreadResponse, exhaustion: PoolExhaustion) {
 
 type SendInput = Parameters<BbPluginApi["sdk"]["threads"]["send"]>[0]["input"];
 
+/** The successor this plugin created for `failureEventId` of `thread`, found by the metadata it was created with. */
+async function findSuccessor(bb: BbPluginApi, thread: ThreadResponse, failureEventId: string): Promise<string | null> {
+  const limit = 100;
+  for (let offset = 0; ; offset += limit) {
+    const page = await bb.sdk.threads.list({
+      projectId: thread.projectId,
+      ...(thread.environmentId === null ? {} : { environmentId: thread.environmentId }),
+      originPluginId: ANTIGRAVITY.pluginId,
+      archived: false,
+      limit,
+      offset,
+    });
+    if (page.length > 0) {
+      const { threads } = await bb.sdk.threads.experimental_listPluginMetadata({ threadIds: page.map((successor) => successor.id) });
+      const match = threads.find(({ metadata }) => {
+        const of = metadata[SUCCESSOR_KEY] as { threadId?: unknown; failureEventId?: unknown } | undefined;
+        return of?.threadId === thread.id && of.failureEventId === failureEventId;
+      });
+      if (match !== undefined) return match.threadId;
+    }
+    if (page.length < limit) return null;
+  }
+}
+
 /**
  * The successor of the episode `record` names while that episode is live: the source has completed no turn since the
- * recorded failure and the successor is not archived. Null otherwise, and when the reads fail.
+ * recorded failure and the successor is neither archived nor deleted. Null when there is none. A failed read throws,
+ * because an unknown successor may be running and a second one would take the same task.
  */
 async function liveSuccessor(bb: BbPluginApi, thread: ThreadResponse, record: HandoffRecord | null): Promise<string | null> {
-  const successorThreadId = record?.successorThreadId ?? null;
-  if (record === null || successorThreadId === null) return null;
+  if (record === null) return null;
   try {
     // Every turn since the recorded failure failed, or a new successor would have been recorded, so the walk back to it
     // is a few rows. A recorded failure past the window counts as an old episode.
@@ -128,11 +159,17 @@ async function liveSuccessor(bb: BbPluginApi, thread: ThreadResponse, record: Ha
     const completed = (event: (typeof recent)[number]) =>
       event.type === "turn/completed" && (event.data as { status?: unknown }).status === "completed";
     if (handled === -1 || recent.slice(0, handled).some(completed)) return null;
-    if ((await bb.sdk.threads.get({ threadId: successorThreadId })).archivedAt !== null) return null;
-    return successorThreadId;
+    // A claim without a successor id is a spawn whose outcome went unrecorded.
+    const successorThreadId = record.successorThreadId ?? (await findSuccessor(bb, thread, record.failureEventId));
+    if (successorThreadId === null) return null;
+    const successor = await bb.sdk.threads.get({ threadId: successorThreadId }).catch((error: unknown) => {
+      if (error instanceof BbHttpError && error.status === 404) return null;
+      throw error;
+    });
+    return successor === null || successor.archivedAt !== null ? null : successorThreadId;
   } catch (error) {
-    bb.log.warn(`Could not read the hand-off episode of ${thread.id}: ${(error as Error).message}`);
-    return null;
+    bb.log.warn(`Could not read the hand-off episode of ${thread.id}, so it stays with the next announcement: ${(error as Error).message}`);
+    throw error;
   }
 }
 
@@ -143,7 +180,6 @@ async function liveSuccessor(bb: BbPluginApi, thread: ThreadResponse, record: Ha
 async function forwardToSuccessor(
   bb: BbPluginApi,
   thread: ThreadResponse,
-  record: HandoffRecord,
   successorThreadId: string,
   failure: { readonly id: string; readonly seq: number },
 ): Promise<boolean> {
@@ -157,7 +193,7 @@ async function forwardToSuccessor(
     });
     const { input, senderThreadId } = (request?.data ?? {}) as { input?: SendInput; senderThreadId?: string | null };
     // Claim the failure before sending, as before spawning: a crash in between loses one message rather than doubling it.
-    await bb.sdk.threads.updatePluginMetadata({ threadId: thread.id, set: { [RECORD_KEY]: { ...record, failureEventId: failure.id } } });
+    await bb.sdk.threads.updatePluginMetadata({ threadId: thread.id, set: { [RECORD_KEY]: { failureEventId: failure.id, successorThreadId } } });
     if (senderThreadId === successorThreadId) return true;
     if (!Array.isArray(input)) return false;
     await bb.sdk.threads.send({
@@ -273,17 +309,17 @@ export function registerQuotaHandoff(bb: BbPluginApi) {
     // A live successor takes every later failure of its episode, a short pause too: waking the source at the reset would
     // put two threads on one task.
     const successorThreadId = await liveSuccessor(bb, thread, record);
-    if (record !== null && successorThreadId !== null && (await forwardToSuccessor(bb, thread, record, successorThreadId, failure))) {
+    if (successorThreadId !== null && (await forwardToSuccessor(bb, thread, successorThreadId, failure))) {
       await movePinAndSettle(bb, thread, successorThreadId);
       return;
     }
     if (shortPauseWaits && successorThreadId === null && waitsForReset(exhaustion, failure.createdAt, config.quotaHandoffAfterMinutes)) return;
-    // Claim the failure before spawning: a crash between the two loses one hand-off rather than doubling it.
+    const execution = await bb.sdk.threads.defaultExecutionOptions({ threadId: thread.id });
+    // Claim the failure right before spawning: a crash between the two loses one hand-off rather than doubling it.
     await bb.sdk.threads.updatePluginMetadata({
       threadId: thread.id,
       set: { [RECORD_KEY]: { failureEventId: failure.id, successorThreadId: null } },
     });
-    const execution = await bb.sdk.threads.defaultExecutionOptions({ threadId: thread.id });
     const successor = await bb.sdk.threads.spawn({
       projectId: thread.projectId,
       environment: thread.environmentId === null ? { type: "project-default" } : { type: "reuse", environmentId: thread.environmentId },
@@ -301,6 +337,7 @@ export function registerQuotaHandoff(bb: BbPluginApi) {
       // The owner finds the task by its name in the sidebar; a generated "Continue interrupted task" hid it on 25.11.
       ...(thread.title === null ? {} : { title: thread.title }),
       visibility: "visible",
+      pluginMetadata: { [SUCCESSOR_KEY]: { threadId: thread.id, failureEventId: failure.id } },
     });
     await bb.sdk.threads.updatePluginMetadata({
       threadId: thread.id,
