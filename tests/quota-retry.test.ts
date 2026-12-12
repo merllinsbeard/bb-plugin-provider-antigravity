@@ -26,6 +26,8 @@ type Setup = {
   metadata?: Record<string, Record<string, unknown>>;
   /** What core answers to `threads.send`; it queues by default. */
   send?: (args: unknown) => Promise<unknown>;
+  /** Threads bb cannot read right now. */
+  unreadable?: string[];
 };
 type Row = { id: string; type: string; createdAt?: number; data?: Record<string, unknown> };
 
@@ -34,7 +36,7 @@ const WORKER: Thread = { parentThreadId: "thr_origin", visibility: "hidden", ori
 const OWNER: Thread = {};
 
 /** Both quota listeners on one fake host, wired the way `server.ts` wires them. */
-function host({ settings = {}, threads, errors = {}, retry = async () => ({ delivery: "queued" }), listDelayMs = 0, logs = {}, metadata: preset = {}, send = async () => ({ ok: true, delivery: "queued" }) }: Setup) {
+function host({ settings = {}, threads, errors = {}, retry = async () => ({ delivery: "queued" }), listDelayMs = 0, logs = {}, metadata: preset = {}, send = async () => ({ ok: true, delivery: "queued" }), unreadable = [] }: Setup) {
   const metadata = new Map<string, Record<string, unknown>>(Object.entries(preset));
   const log = (threadId: string): Row[] => {
     if (logs[threadId] !== undefined) return logs[threadId];
@@ -53,6 +55,7 @@ function host({ settings = {}, threads, errors = {}, retry = async () => ({ deli
     sdk: {
       threads: {
         get: async ({ threadId }: { threadId: string }) => {
+          if (unreadable.includes(threadId)) throw new Error(`Thread ${threadId}: service unavailable`);
           const thread = threads[threadId];
           if (thread === undefined) throw Object.assign(new Error(`Thread ${threadId} not found`), { status: 404 });
           return makeThreadResponse({ id: threadId, providerId: "antigravity", visibility: "visible", projectId: "proj_p", environmentId: "env_e", ...thread });
@@ -273,6 +276,19 @@ describe("a visible top-level thread whose pool is out", () => {
     expect(await fail("thr_owner")).toEqual([]);
     expect(retries()).toEqual([]);
     expect(spawns()).toHaveLength(1);
+  });
+
+  it("neither wakes the thread at the reset nor starts a successor while the live one cannot be read", async () => {
+    const { fail, retries, spawns, sends } = host({
+      threads: { thr_owner: OWNER, thr_succ: OWNER },
+      logs: { thr_owner: episode },
+      metadata: inEpisode,
+      unreadable: ["thr_succ"],
+    });
+    await fail("thr_owner");
+    expect(retries()).toEqual([]);
+    expect(spawns()).toHaveLength(0);
+    expect(sends()).toHaveLength(0);
   });
 
   it("waits for the reset instead when the hand-off is off", async () => {
