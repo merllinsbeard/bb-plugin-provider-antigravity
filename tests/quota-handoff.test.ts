@@ -381,6 +381,28 @@ describe("quota hand-off", () => {
     expect(sends().map((send) => send.threadId)).toEqual(["thr_next1"]);
   });
 
+  it.each<[string, Outage]>([
+    ["the failed turn's request cannot be read", (method, args) => method === "threads.events.list" && args.beforeSeq !== undefined],
+    ["the claim on the failure cannot be written once", (method, args) => method === "threads.updatePluginMetadata" && args.quotaHandoff?.failureEventId === "evt_2"],
+  ])("starts no second successor when %s, and forwards once bb answers", async (_, failing) => {
+    let failed = false;
+    const once: Outage = (method, args) => !failed && (failed = failing(method, args));
+    const log = failedTurn(1);
+    const { fail, created, sends, metadata, outage } = host({ logs: { thr_src: log } });
+    await fail({ id: "thr_src" });
+    log.push(...failedTurn(2));
+    outage.failing = once;
+    await fail({ id: "thr_src" });
+    expect(created).toHaveLength(1);
+    expect(sends()).toHaveLength(0);
+    expect(metadata.get("thr_src")).toMatchObject({ quotaHandoff: { failureEventId: "evt_1", successorThreadId: "thr_next1" } });
+
+    outage.failing = () => false;
+    await fail({ id: "thr_src" });
+    expect(created).toHaveLength(1);
+    expect(sends().map((send) => send.threadId)).toEqual(["thr_next1"]);
+  });
+
   it("starts no second successor while the source's history since the hand-off cannot be read", async () => {
     const log = failedTurn(1);
     const { fail, created, sends, outage } = host({ logs: { thr_src: log } });
