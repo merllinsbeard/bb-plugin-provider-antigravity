@@ -123,7 +123,14 @@ describe("shareConversations", () => {
       writeFileSync(path.join(altDir, "conversations", "keep.db"), "alt-copy");
       writeFileSync(path.join(altDir, "conversations", "move.db"), "moved-copy");
 
-      shareConversations(paths, { name: "alt" as AccountName, dir: altDir, disabled: false, disabledReason: null, egress: { kind: "direct" } });
+      shareConversations(paths, {
+        name: "alt" as AccountName,
+        dir: altDir,
+        disabled: false,
+        disabledReason: null,
+        probeMode: "direct",
+        egress: { kind: "direct" },
+      });
       expect(readFileSync(path.join(paths.agyStateDir, "conversations", "keep.db"), "utf8")).toBe("store-copy");
       expect(readFileSync(path.join(paths.agyStateDir, "conversations", "move.db"), "utf8")).toBe("moved-copy");
       expect(existsSync(path.join(altDir, "conversations", "move.db"))).toBe(false);
