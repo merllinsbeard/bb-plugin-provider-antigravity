@@ -95,12 +95,9 @@ function matchingUsageWindows(providerId: string, model: string, windows: readon
       return want3p ? is3p : !is3p && /gemini/i.test(tag);
     });
   }
-  if (providerId === "claude-code") {
-    const lowerModel = model.toLowerCase();
-    // General (unscoped) Claude windows gate every model on the account; model-scoped windows gate only their own model.
-    return windows.filter((w) => w.model === undefined || w.model === null || lowerModel.includes(w.model.toLowerCase()));
-  }
-  return windows;
+  const lowerModel = model.toLowerCase();
+  // Unscoped windows gate every model on the account; model-scoped windows gate only their matching model.
+  return windows.filter((w) => w.model === undefined || w.model === null || lowerModel.includes(w.model.toLowerCase()));
 }
 
 function earliestIso(values: readonly (string | null | undefined)[]): string | null {
@@ -132,7 +129,7 @@ export function pickHandoffTarget(
   const exhaustedResets: (string | null)[] = [];
   for (const candidate of eligible) {
     const entry = usage[candidate.providerId];
-    if (entry === undefined) return { kind: "target", target: candidate };
+    if (entry === undefined || entry.status === "error") return { kind: "target", target: candidate };
     if (entry.status !== "ok") continue;
     const relevant = matchingUsageWindows(candidate.providerId, candidate.model, entry.windows as readonly UsageWindow[]);
     const blocked = relevant.filter((w) => w.usedPercent >= 100);
@@ -319,8 +316,8 @@ async function forwardToSuccessor(
   await bb.sdk.threads.updatePluginMetadata({ threadId: thread.id, set: { [RECORD_KEY]: { failureEventId: failure.id, successorThreadId } } });
   if (senderThreadId === successorThreadId) return true;
   if (!Array.isArray(input)) return false;
+  const provider = thread.providerId === ANTIGRAVITY.providerId ? "Antigravity" : thread.providerId;
   try {
-    const provider = thread.providerId === ANTIGRAVITY.providerId ? "Antigravity" : thread.providerId;
     await bb.sdk.threads.send({
       threadId: successorThreadId,
       mode: "queue-if-active",
@@ -333,7 +330,7 @@ async function forwardToSuccessor(
     bb.log.warn(`Could not forward the failed turn of ${thread.id} to ${successorThreadId}: ${(error as Error).message}`);
     return false;
   }
-  bb.log.info(`Thread ${thread.id} is still out of Antigravity quota; forwarded its failed turn to ${successorThreadId}.`);
+  bb.log.info(`Thread ${thread.id} is still out of ${provider} quota; forwarded its failed turn to ${successorThreadId}.`);
   return true;
 }
 
@@ -396,7 +393,7 @@ async function announceAllExhausted(bb: BbPluginApi, thread: ThreadResponse, nea
       method: "notifications.send",
       input: {
         title: `All quotas exhausted: ${thread.title ?? thread.titleFallback ?? thread.id}`,
-        body: `Every configured hand-off provider is out of quota.${reset}`,
+        body: `Every configured hand-off provider is currently unavailable or out of quota.${reset}`,
         threadId: thread.id,
       },
       outputSchema: z.object({ ok: z.literal(true), channels: z.array(z.string()) }),
@@ -417,7 +414,7 @@ async function waitForProviderRetryDecline(
   bb: BbPluginApi,
   threadId: string,
   requestId: string,
-  pollDelaysMs: readonly number[] = [0, 250, 500, 1000, 2000, 3000],
+  pollDelaysMs: readonly number[] = [0, 250, 500, 1000, 2000, 3000, 5000],
 ): Promise<boolean> {
   for (const delay of pollDelaysMs) {
     if (delay > 0) await new Promise((resolve) => setTimeout(resolve, delay));
@@ -435,6 +432,7 @@ async function waitForProviderRetryDecline(
       return false;
     }
   }
+  bb.log.info(`Timed out waiting for provider-retry decision on ${threadId} (${requestId}); skipping external hand-off.`);
   return false;
 }
 
@@ -492,10 +490,9 @@ export function registerQuotaHandoff(bb: BbPluginApi) {
   };
 
   async function readLiveUsage(): Promise<ProviderUsageSnapshot | null> {
-    const usageFn = (bb.sdk as { system?: { usageLimits?: (args?: { refresh?: boolean }) => Promise<ProviderUsageSnapshot> } }).system?.usageLimits;
-    if (typeof usageFn !== "function") return null;
+    if (typeof bb.sdk.system?.usageLimits !== "function") return null;
     try {
-      return await usageFn({});
+      return await bb.sdk.system.usageLimits({});
     } catch (error) {
       bb.log.warn(`Could not read live provider usage before hand-off; failing open to first target: ${(error as Error).message}`);
       return null;
@@ -545,7 +542,7 @@ export function registerQuotaHandoff(bb: BbPluginApi) {
         set: { [RECORD_KEY]: { failureEventId: failure.id, successorThreadId: null } },
       });
       bb.log.warn(`Thread ${thread.id} ran out of quota and every configured hand-off provider is also exhausted.`);
-      await announceAllExhausted(bb, thread, pick.nearestReset ?? exhaustion.resetsAt);
+      await announceAllExhausted(bb, thread, earliestIso([pick.nearestReset, exhaustion.resetsAt]));
       return;
     }
     const { target } = pick;

@@ -12,7 +12,7 @@ const FAILED_AT = Date.parse("2026-11-25T12:02:36.133Z");
 type Row = { id: string; type: string; data?: Record<string, unknown> };
 type Failure = { id: string; message: string; detail?: string; type?: "system/error" | "provider/error" };
 type Setup = {
-  settings?: Record<string, string | boolean>;
+  settings?: Record<string, string | boolean | number>;
   /** The error that failed each thread's latest turn, written after that turn's request. */
   errors?: Record<string, Failure>;
   /** A thread's whole event log, oldest first, for cases one error cannot describe. */
@@ -582,10 +582,17 @@ describe("quota hand-off", () => {
     expect(spawns()[0]).toMatchObject({ providerId: "antigravity", model: "claude-opus-5-5", reasoningLevel: "medium" });
   });
 
-  it("does not spawn a doomed successor when every candidate is confirmed exhausted, and notifies the owner", async () => {
+  it("does not spawn a doomed successor when every candidate is confirmed exhausted, and reports the earliest reset including the source thread", async () => {
+    const geminiSoon = {
+      thr_src: {
+        id: "evt_soon",
+        message: 'agy-pool: every Antigravity account is out of Gemini quota. The nearest reset is 2026-12-13T23:06:05Z (account "ultra").',
+      },
+    };
     const { fail, spawns, notifications } = host({
-      errors,
+      errors: geminiSoon,
       settings: {
+        quotaHandoffAfterMinutes: 0,
         quotaHandoffProvider: "codex",
         quotaHandoffModel: "gpt-6.3-astra",
         quotaHandoffReasoning: "medium",
@@ -600,7 +607,26 @@ describe("quota hand-off", () => {
     expect(spawns()).toHaveLength(0);
     expect(notifications).toHaveLength(1);
     expect(notifications[0].input.title).toContain("All quotas exhausted");
-    expect(notifications[0].input.body).toContain("2026-12-17 09:59 UTC");
+    expect(notifications[0].input.body).toContain("2026-12-13 23:06 UTC");
+  });
+
+  it("fails open to a candidate whose per-provider usage entry returned status: 'error'", async () => {
+    const { fail, spawns } = host({
+      errors,
+      settings: {
+        quotaHandoffProvider: "claude-code",
+        quotaHandoffModel: "claude-opus-5-5",
+        quotaHandoffReasoning: "medium",
+        quotaHandoffFallbacks: "codex/gpt-6.3-astra medium",
+      },
+      usage: {
+        "claude-code": { status: "error", message: "usage lookup timed out" },
+        codex: { status: "error", message: "usage lookup timed out" },
+      },
+    });
+    await fail({ id: "thr_src" });
+    expect(spawns()).toHaveLength(1);
+    expect(spawns()[0]).toMatchObject({ providerId: "claude-code", model: "claude-opus-5-5", reasoningLevel: "medium" });
   });
 
   it("fails open to the first eligible target when usageLimits throws", async () => {
