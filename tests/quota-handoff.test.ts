@@ -1,7 +1,7 @@
 import { describe, expect, it } from "vitest";
 import { experimental_BbHttpError as BbHttpError } from "@get-bb/plugin-sdk";
 import { createFakePluginHost, makeThreadResponse } from "@get-bb/plugin-sdk/testing";
-import { registerQuotaHandoff, parsePoolExhaustion } from "../src/quota-handoff.ts";
+import { registerQuotaHandoff, parsePoolExhaustion, parseHandoffTargets, pickHandoffTarget } from "../src/quota-handoff.ts";
 
 const POOL_OUT =
   'agy-pool: every Antigravity account is out of Claude/GPT quota. The nearest reset is 2026-11-25T15:02:36.133Z (account "acc5").';
@@ -17,6 +17,12 @@ type Setup = {
   errors?: Record<string, Failure>;
   /** A thread's whole event log, oldest first, for cases one error cannot describe. */
   logs?: Record<string, Row[]>;
+  /** Live provider usage snapshot returned by `sdk.system.usageLimits`. */
+  usage?: Record<string, unknown> | (() => Promise<Record<string, unknown>>);
+  /** Response returned by `provider-retry` `decision.get` RPC. */
+  retryDecision?: (input: unknown) => Promise<unknown>;
+  /** Extra thread records returned by `threads.get`. */
+  threads?: Record<string, Partial<Parameters<typeof makeThreadResponse>[0]>>;
   /** What the push-notifications plugin does with a notification; it answers ok by default. */
   notify?: (input: unknown) => Promise<unknown>;
   sidebar?: (input: unknown) => Promise<unknown>;
@@ -31,6 +37,9 @@ function host({
   settings = {},
   errors = {},
   logs = {},
+  usage,
+  retryDecision,
+  threads = {},
   notify = async () => ({ ok: true, channels: ["mobile"] }),
   sidebar = async () => ({ ok: true }),
 }: Setup = {}) {
@@ -116,18 +125,28 @@ function host({
         get: async ({ threadId }: { threadId: string }) => {
           reach("threads.get", { threadId });
           if (deleted.has(threadId)) throw new BbHttpError({ status: 404, code: "thread_not_found", message: "Thread not found", body: null });
-          return makeThreadResponse({ id: threadId, archivedAt: archived.has(threadId) ? 1 : null });
+          return makeThreadResponse({ id: threadId, archivedAt: archived.has(threadId) ? 1 : null, ...threads[threadId] });
         },
         pin: async ({ threadId }: { threadId: string }) => {
           pinned.push(threadId);
           return { ok: true };
         },
       },
+      ...(usage === undefined
+        ? {}
+        : {
+            system: {
+              usageLimits: async () => (typeof usage === "function" ? usage() : usage),
+            },
+          }),
       plugins: {
         callRpc: async ({ pluginId, method, input }: { pluginId: string; method: string; input: unknown }) => {
           if (pluginId === "bb-sidebar" && method === "settle") {
             settled.push((input as { threadId: string }).threadId);
             return sidebar(input);
+          }
+          if (pluginId === "provider-retry" && method === "decision.get") {
+            return retryDecision ? retryDecision(input) : null;
           }
           notifications.push({ pluginId, method, input });
           return notify(input);
@@ -141,9 +160,14 @@ function host({
       thread: makeThreadResponse({ providerId: "antigravity", projectId: "proj_p", environmentId: "env_e", visibility: "visible", ...thread }),
       error: errors[thread.id]?.message ?? null,
     });
+  const failTurn = (event: { threadId: string; requestId: string; errorInfo: { category: string } | null }) =>
+    harness.behavior.emitThreadEvent("turn.failed", {
+      attemptNumber: 1,
+      ...event,
+    } as never);
   const spawns = () => harness.inspection.sdk.callsTo("threads.spawn").map(([args]) => args as any);
   const sends = () => harness.inspection.sdk.callsTo("threads.send").map(([args]) => args as any);
-  return { bb, harness, fail, spawns, sends, metadata, notifications, settled, pinned, archived, deleted, outage, created };
+  return { bb, harness, fail, failTurn, spawns, sends, metadata, notifications, settled, pinned, archived, deleted, outage, created };
 }
 
 describe("parsePoolExhaustion", () => {
@@ -478,11 +502,169 @@ describe("quota hand-off", () => {
   it("follows the plugin settings: target and the off switch", async () => {
     const custom = host({ errors, settings: { quotaHandoffProvider: "codex", quotaHandoffModel: "gpt-6", quotaHandoffReasoning: "high" } });
     await custom.fail({ id: "thr_src" });
-    expect(custom.spawns()[0]).toMatchObject({ providerId: "codex", model: "gpt-6", reasoningLevel: "high" });
+    expect(custom.spawns()[0]).toMatchObject({ providerId: "codex", model: "gpt-6", reasoningLevel: "high", serviceTier: "default" });
 
     const off = host({ errors, settings: { quotaHandoff: false } });
     await off.fail({ id: "thr_src" });
     expect(off.spawns()).toHaveLength(0);
     expect(off.settled).toEqual([]);
+  });
+
+  it("parses and deduplicates quotaHandoffFallbacks while ignoring malformed entries", () => {
+    const targets = parseHandoffTargets(
+      { providerId: "codex", model: "gpt-6.3-astra", reasoningLevel: "medium" },
+      "codex/gpt-6.3-astra medium, claude-code/claude-opus-5-5 medium, badline, antigravity/claude-opus-5-5 medium",
+    );
+    expect(targets).toEqual([
+      { providerId: "codex", model: "gpt-6.3-astra", reasoningLevel: "medium" },
+      { providerId: "claude-code", model: "claude-opus-5-5", reasoningLevel: "medium" },
+      { providerId: "antigravity", model: "claude-opus-5-5", reasoningLevel: "medium" },
+    ]);
+  });
+
+  it("skips a 100%-exhausted primary target (even when a sub-model window like Fable has headroom) and picks the first live fallback", async () => {
+    const { fail, spawns } = host({
+      errors,
+      settings: {
+        quotaHandoffProvider: "claude-code",
+        quotaHandoffModel: "claude-opus-5-5",
+        quotaHandoffReasoning: "medium",
+        quotaHandoffFallbacks: "codex/gpt-6.3-astra medium, antigravity/claude-opus-5-5 medium",
+      },
+      usage: {
+        "claude-code": {
+          status: "ok",
+          windows: [
+            { label: "Weekly limit", usedPercent: 100, resetsAt: "2026-12-17T09:59:59Z" },
+            { label: "Fable", usedPercent: 14, model: "fable", resetsAt: "2026-12-17T09:59:59Z" },
+          ],
+        },
+        codex: {
+          status: "ok",
+          windows: [{ label: "Weekly limit", usedPercent: 25, resetsAt: "2026-12-19T06:12:08Z" }],
+        },
+      },
+    });
+    await fail({ id: "thr_src" });
+    expect(spawns()).toHaveLength(1);
+    expect(spawns()[0]).toMatchObject({ providerId: "codex", model: "gpt-6.3-astra", reasoningLevel: "medium", serviceTier: "default" });
+  });
+
+  it("falls back to antigravity 3p Claude bucket when Gemini exhausted and Claude+Codex are both at 100%", async () => {
+    const geminiOut = {
+      thr_src: {
+        id: "evt_g",
+        message: 'agy-pool: every Antigravity account is out of Gemini quota. The nearest reset is 2026-12-20T18:06:05Z (account "ultra").',
+      },
+    };
+    const { fail, spawns } = host({
+      errors: geminiOut,
+      settings: {
+        quotaHandoffProvider: "codex",
+        quotaHandoffModel: "gpt-6.3-astra",
+        quotaHandoffReasoning: "medium",
+        quotaHandoffFallbacks: "claude-code/claude-opus-5-5 medium, antigravity/claude-opus-5-5 medium",
+      },
+      usage: {
+        codex: { status: "ok", windows: [{ label: "Weekly limit", usedPercent: 100, resetsAt: "2026-12-19T06:12:08Z" }] },
+        "claude-code": { status: "ok", windows: [{ label: "Weekly limit", usedPercent: 100, resetsAt: "2026-12-17T09:59:59Z" }] },
+        antigravity: {
+          status: "ok",
+          windows: [
+            { id: "ultra:gemini-weekly", label: "ultra 7d · Gemini", usedPercent: 100, resetsAt: "2026-12-20T18:06:05Z" },
+            { id: "ultra:3p-weekly", label: "ultra 7d · Claude/GPT", usedPercent: 0, resetsAt: null },
+          ],
+        },
+      },
+    });
+    await fail({ id: "thr_src" });
+    expect(spawns()).toHaveLength(1);
+    expect(spawns()[0]).toMatchObject({ providerId: "antigravity", model: "claude-opus-5-5", reasoningLevel: "medium" });
+  });
+
+  it("does not spawn a doomed successor when every candidate is confirmed exhausted, and notifies the owner", async () => {
+    const { fail, spawns, notifications } = host({
+      errors,
+      settings: {
+        quotaHandoffProvider: "codex",
+        quotaHandoffModel: "gpt-6.3-astra",
+        quotaHandoffReasoning: "medium",
+        quotaHandoffFallbacks: "claude-code/claude-opus-5-5 medium",
+      },
+      usage: {
+        codex: { status: "ok", windows: [{ label: "Weekly limit", usedPercent: 100, resetsAt: "2026-12-19T06:12:08Z" }] },
+        "claude-code": { status: "ok", windows: [{ label: "Weekly limit", usedPercent: 100, resetsAt: "2026-12-17T09:59:59Z" }] },
+      },
+    });
+    await fail({ id: "thr_src" });
+    expect(spawns()).toHaveLength(0);
+    expect(notifications).toHaveLength(1);
+    expect(notifications[0].input.title).toContain("All quotas exhausted");
+    expect(notifications[0].input.body).toContain("2026-12-17 09:59 UTC");
+  });
+
+  it("fails open to the first eligible target when usageLimits throws", async () => {
+    const { fail, spawns } = host({
+      errors,
+      settings: {
+        quotaHandoffProvider: "codex",
+        quotaHandoffModel: "gpt-6.3-astra",
+        quotaHandoffReasoning: "medium",
+      },
+      usage: async () => {
+        throw new Error("usage collector down");
+      },
+    });
+    await fail({ id: "thr_src" });
+    expect(spawns()).toHaveLength(1);
+    expect(spawns()[0]).toMatchObject({ providerId: "codex", model: "gpt-6.3-astra", reasoningLevel: "medium" });
+  });
+
+  it("hands off Claude/Codex owner threads when quotaHandoffAllProviders is enabled and provider-retry declines", async () => {
+    const claudeErr = { thr_claude: { id: "evt_c", message: "You have reached your weekly usage limit." } };
+    const { failTurn, spawns, settled } = host({
+      errors: claudeErr,
+      threads: { thr_claude: { providerId: "claude-code", visibility: "visible", parentThreadId: null, originPluginId: null } },
+      settings: {
+        quotaHandoffAllProviders: true,
+        quotaHandoffProvider: "codex",
+        quotaHandoffModel: "gpt-6.3-astra",
+        quotaHandoffReasoning: "medium",
+        quotaHandoffFallbacks: "antigravity/gemini-4-neon high, claude-code/claude-opus-5-5 medium",
+      },
+      retryDecision: async () => ({ requestId: "req_1", decision: { kind: "decline", reason: "beyond-maximum-wait" } }),
+      usage: {
+        codex: { status: "ok", windows: [{ label: "Weekly limit", usedPercent: 100, resetsAt: "2026-12-19T06:12:08Z" }] },
+        antigravity: { status: "ok", windows: [{ id: "ultra:gemini-weekly", label: "ultra 7d · Gemini", usedPercent: 1, resetsAt: "2026-12-20T18:06:05Z" }] },
+      },
+    });
+    await failTurn({ threadId: "thr_claude", requestId: "req_1", errorInfo: { category: "rate-limit" } });
+    expect(spawns()).toHaveLength(1);
+    expect(spawns()[0]).toMatchObject({ providerId: "antigravity", model: "gemini-4-neon", reasoningLevel: "high" });
+    expect(settled).toEqual(["thr_claude"]);
+  });
+
+  it("stands down on Claude/Codex rate-limit failures when provider-retry queued a retry", async () => {
+    const claudeErr = { thr_claude: { id: "evt_c", message: "Rate limit" } };
+    const { failTurn, spawns } = host({
+      errors: claudeErr,
+      threads: { thr_claude: { providerId: "claude-code", visibility: "visible", parentThreadId: null, originPluginId: null } },
+      settings: {
+        quotaHandoffAllProviders: true,
+        quotaHandoffFallbacks: "antigravity/gemini-4-neon high",
+      },
+      retryDecision: async () => ({ requestId: "req_1", decision: { kind: "retry", reason: "resets in 30m" } }),
+    });
+    await failTurn({ threadId: "thr_claude", requestId: "req_1", errorInfo: { category: "rate-limit" } });
+    expect(spawns()).toHaveLength(0);
+  });
+
+  it("pickHandoffTarget skips antigravity 3p when Claude/GPT itself exhausted", () => {
+    const targets = parseHandoffTargets(
+      { providerId: "antigravity", model: "claude-opus-5-5", reasoningLevel: "medium" },
+      "antigravity/gemini-4-neon high",
+    );
+    const pick = pickHandoffTarget(targets, null, "antigravity", "Claude/GPT");
+    expect(pick).toEqual({ kind: "target", target: { providerId: "antigravity", model: "gemini-4-neon", reasoningLevel: "high" } });
   });
 });
