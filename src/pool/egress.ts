@@ -3,7 +3,7 @@ import path from "node:path";
 
 export const PROXY_FILE = "agy-pool-proxy";
 
-export const NO_PROXY = "localhost,127.0.0.1,::1,100.64.0.0/10,.ts.net";
+export const NO_PROXY = "localhost,127.0.0.1,::1,100.64.0.0/10,.ts.net,api.telegram.org";
 
 const SCHEMES: Readonly<Record<string, string>> = { "http:": "80", "https:": "443", "socks5:": "1080" };
 
