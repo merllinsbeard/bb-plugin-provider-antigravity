@@ -97,14 +97,11 @@ export async function resolveAccount(ports: ResolvePorts, request: LaunchRequest
   const outOf = (name: AccountName) => request.refused.includes(name) || markedUntil(name) !== undefined;
   const outOfQuota = family === null ? "out of quota" : `out of ${familyLabel(family)} quota`;
   // A thread keeps its account until agy refuses it for the family the thread
-  // uses. Conversations live in one store shared by every account, so moving
-  // is lossless.
-  const enabled = (name: AccountName) => byName(accounts, name)?.disabled !== true;
-  if (bound && !outOf(bound.account) && request.rebalance !== true && enabled(bound.account)) {
-    const account = byName(accounts, bound.account);
-    if (!account)
-      return { ok: false, message: `agy-pool: thread ${threadId} is bound to account "${bound.account}", which no longer exists.` };
-    const resolved = launchable(account);
+  // uses, or that account is disabled or removed from the pool. Conversations
+  // live in one store shared by every account, so moving is lossless.
+  const boundAccount = bound === undefined ? undefined : byName(accounts, bound.account);
+  if (bound && boundAccount && !boundAccount.disabled && !outOf(bound.account) && request.rebalance !== true) {
+    const resolved = launchable(boundAccount);
     return resolved.ok ? record(resolved.account, bound.boundAt) : resolved;
   }
   const authorized = accounts.filter(isUsable).filter(isAuthenticated);

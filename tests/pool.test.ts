@@ -720,6 +720,14 @@ describe("agy-pool launcher", () => {
       expect(bindings().threads.thr_moved.account).toBe("default");
     });
 
+    it("moves a thread bound to an account that was removed from the pool", async () => {
+      account(accountDir("alt"), { usage: { gemini5h: 1, geminiWeekly: 1 }, label: "alt" });
+      expect(accountOf((await launch({ BB_THREAD_ID: "thr_removed" })).stdout)).toBe("alt");
+      rmSync(accountDir("alt"), { recursive: true, force: true });
+      expect(accountOf((await launch({ BB_THREAD_ID: "thr_removed" })).stdout)).toBe("default");
+      expect(bindings().threads.thr_removed.account).toBe("default");
+    });
+
     it("rejects an unknown account and names `agy-pool enable` when every signed-in account is disabled", async () => {
       const unknown = await launch({}, ["disable", "nobody"]);
       expect(unknown.code).toBe(1);
