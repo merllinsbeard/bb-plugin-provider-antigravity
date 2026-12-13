@@ -408,7 +408,12 @@ describe("agy-pool launcher", () => {
   }
 
   function env(extra: Record<string, string>) {
-    const base = Object.fromEntries(Object.entries(process.env).filter(([key]) => !key.startsWith("BB_") && !key.startsWith("AGY_")));
+    const proxyKeys = new Set(["http_proxy", "https_proxy", "no_proxy"]);
+    const base = Object.fromEntries(
+      Object.entries(process.env).filter(
+        ([key]) => !key.startsWith("BB_") && !key.startsWith("AGY_") && !proxyKeys.has(key.toLowerCase()),
+      ),
+    );
     return { ...base, HOME: home, BB_ANTIGRAVITY_EXECUTABLE: fakeAgy, AGY_FAKE_LOG: log, ...extra } as NodeJS.ProcessEnv;
   }
 
@@ -942,7 +947,7 @@ describe("agy-pool launcher", () => {
   });
 
   const PROXY = "http://pool-user:s3cret@127.0.0.1:3128";
-  const NO_PROXY = "localhost,127.0.0.1,::1,100.64.0.0/10,.ts.net";
+  const NO_PROXY = "localhost,127.0.0.1,::1,100.64.0.0/10,.ts.net,api.telegram.org";
   const proxied = (url: string) => `|account=alt|https_proxy=${url}|http_proxy=${url}|no_proxy=${NO_PROXY}`;
   const usageCalls = () => readFileSync(log, "utf8").trim().split("\n").filter((line) => line.startsWith("-p /usage"));
 
