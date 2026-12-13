@@ -53,11 +53,14 @@ Use `bin/agy-pool` from the plugin directory (or symlink it onto your `PATH`):
 # Add an account routed through its own proxy
 ./bin/agy-pool login acc2 --proxy "http://user:pass@host:port"
 
+# Add an account that probes quota only through `agy -p /usage` (no direct curl API calls)
+./bin/agy-pool login ultra --proxy "http://user:pass@host:port" --native-probe
+
 # Add an account without a proxy (direct)
 ./bin/agy-pool login acc3
 ```
 
-When `--proxy` is passed, `agy-pool login` saves the proxy URL to `~/.local/share/agy-accounts/<name>/agy-pool-proxy` (mode `0600`), verifies the exit IP and country through that proxy first, and only then starts `agy acp --login` through it. If the proxy check fails, sign-in does not run.
+When `--proxy` is passed, `agy-pool login` saves the proxy URL to `~/.local/share/agy-accounts/<name>/agy-pool-proxy` (mode `0600`), verifies the exit IP and country through that proxy first, and only then starts `agy acp --login` through it. If the proxy check fails, sign-in does not run. Passing `--native-probe` writes `agy-pool-native-probe` (mode `0600`) so quota probes skip direct HTTPS `curl` calls and use only `agy -p /usage` with a 180 s cache.
 
 Supported proxy schemes: `http://`, `https://`, and `socks5://` (credentials allowed).
 
@@ -71,7 +74,7 @@ Supported proxy schemes: `http://`, `https://`, and `socks5://` (credentials all
 ./bin/agy-pool enable acc2
 ```
 
-`list` prints JSON with every account's sign-in state, `disabled` flag, egress route (`direct`, `proxy host:port`, or `unusable`), bound and live thread counts, and live quota windows; it probes all enabled accounts at once and never probes a disabled one. Each account keeps its last probe for 45 s (30 s for a failed one) in its own folder, shared by `list`, the usage panel and thread starts; `list --refresh` measures again. `sync` propagates `settings.json` from the default account to every added pool account, gives each added account its own machine id, and migrates any unshared conversation folders without touching auth tokens or proxy files.
+`list` prints JSON with every account's sign-in state, `disabled` flag, egress route (`direct`, `proxy host:port`, or `unusable`), `probeMode` (`direct` or `native`), bound and live thread counts, and live quota windows; it probes all enabled accounts at once and never probes a disabled one. Each account keeps its last probe for 45 s (180 s for `native` probe mode, 30 s for a failed probe) in its own folder, shared by `list`, the usage panel and thread starts; `list --refresh` measures again. `sync` propagates `settings.json` from the default account to every added pool account, gives each added account its own machine id, and migrates any unshared conversation folders without touching auth tokens or proxy files.
 
 `stats [--since 24h|7d|30d|all] [--json]` (default `24h`) reads agy's own conversation databases read-only, with no proxy in the request path, and reports model calls, input, cache-read, output and thinking tokens, the prompt-cache hit rate, average context, TTFT, generation speed and downgraded calls, overall and per model. It prints numbers and model names only, never conversation text.
 

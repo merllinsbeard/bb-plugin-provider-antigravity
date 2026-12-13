@@ -13,6 +13,8 @@ export const QUOTA_CACHE_FILE = "agy-pool-quota-cache.json";
 
 /** A reading stays good this long; quota moves slowly next to a thread start. */
 const READING_TTL_MS = 45_000;
+/** Native-probe accounts skip direct HTTPS polling and cache `agy -p /usage` readings for 3 minutes. */
+export const NATIVE_READING_TTL_MS = 180_000;
 /** A probe that failed on the network is not repeated for this long. */
 const FAILURE_TTL_MS = 30_000;
 
@@ -50,14 +52,14 @@ const outcomeSchema = z.union([
 const entrySchema = z.object({ version: z.literal(1), checkedAt: z.number(), outcome: outcomeSchema });
 
 /** How long an outcome may be served again, or null when the probe learned it without the network and repeats it for free. */
-function ttl(outcome: ProbeOutcome): number | null {
-  if (outcome.ok) return READING_TTL_MS;
+function ttl(outcome: ProbeOutcome, readingTtlMs = READING_TTL_MS): number | null {
+  if (outcome.ok) return readingTtlMs;
   const { status } = outcome.failure;
   return status === "error" || status === "proxy_down" || status === "expired" ? FAILURE_TTL_MS : null;
 }
 
 /** The account's last probe while it is still fresh at `nowMs`, else null; a missing or unreadable file is a miss. */
-export function readQuotaCache(accountDir: string, nowMs: number): ProbeOutcome | null {
+export function readQuotaCache(accountDir: string, nowMs: number, readingTtlMs = READING_TTL_MS): ProbeOutcome | null {
   let json: unknown;
   try {
     json = JSON.parse(readFileSync(path.join(accountDir, QUOTA_CACHE_FILE), "utf8"));
@@ -68,7 +70,7 @@ export function readQuotaCache(accountDir: string, nowMs: number): ProbeOutcome 
   if (!entry.success) return null;
   const outcome: ProbeOutcome = entry.data.outcome;
   const age = nowMs - entry.data.checkedAt;
-  const fresh = ttl(outcome);
+  const fresh = ttl(outcome, readingTtlMs);
   return fresh !== null && age >= 0 && age < fresh ? outcome : null;
 }
 

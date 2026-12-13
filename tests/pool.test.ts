@@ -9,9 +9,12 @@ import { afterEach, beforeEach, describe, expect, it } from "vitest";
 import {
   HOST_MACHINE_ID,
   MACHINE_ID_FILE,
+  NATIVE_PROBE_FILE,
+  account as readPoolAccount,
   accountCommand,
   ensureMachineId,
   poolPaths,
+  setNativeProbe,
   type AccountName,
   type UsableAccount,
 } from "../src/pool/account.ts";
@@ -383,11 +386,23 @@ describe("agy-pool launcher", () => {
   const accountDir = (account: string) => path.join(home, ".local", "share", "agy-accounts", account);
   const bindings = () => JSON.parse(readFileSync(path.join(home, ".local", "state", "agy-pool", "bindings.json"), "utf8"));
 
-  function account(dir: string, opts: { usage?: Fractions; signedIn?: boolean; label?: string; proxy?: string; print?: "quota" | "throttle" | "verify" | "location" }) {
+  function account(
+    dir: string,
+    opts: {
+      usage?: Fractions;
+      signedIn?: boolean;
+      label?: string;
+      proxy?: string;
+      nativeProbe?: boolean;
+      token?: string;
+      print?: "quota" | "throttle" | "verify" | "location";
+    },
+  ) {
     mkdirSync(dir, { recursive: true });
     if (opts.print) writeFileSync(path.join(dir, "fake-print"), opts.print);
     if (opts.proxy !== undefined) writeFileSync(path.join(dir, "agy-pool-proxy"), `${opts.proxy}\n`, { mode: 0o600 });
-    if (opts.signedIn ?? true) writeFileSync(path.join(dir, "antigravity-oauth-token"), "");
+    if (opts.nativeProbe) writeFileSync(path.join(dir, NATIVE_PROBE_FILE), "", { mode: 0o600 });
+    if (opts.signedIn ?? true) writeFileSync(path.join(dir, "antigravity-oauth-token"), opts.token ?? "");
     if (opts.usage) writeFileSync(path.join(dir, "fake-usage.json"), usageJson(opts.usage));
     if (opts.label) writeFileSync(path.join(dir, "fake-name"), opts.label);
   }
@@ -791,6 +806,68 @@ describe("agy-pool launcher", () => {
       expect(disabledReason(accountDir("alt"))).toMatch(/^verification required/);
       expect(existsSync(path.join(home, ".local", "state", "agy-pool", "exhausted.json"))).toBe(false);
     });
+
+    it("skips direct-api curl for a native-probe account and keeps its reading cached past 45 s", async () => {
+      const freshToken = JSON.stringify({
+        token: { access_token: "secret-access-token", expiry: new Date(Date.now() + 3600_000).toISOString() },
+      });
+      const makeProxy = async () => {
+        const connects: string[] = [];
+        const server = createServer();
+        server.on("connect", (req, socket) => {
+          connects.push(req.url ?? "");
+          socket.end("HTTP/1.1 502 Bad Gateway\r\n\r\n");
+        });
+        await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", resolve));
+        return { server, port: (server.address() as AddressInfo).port, connects };
+      };
+      const directProxy = await makeProxy();
+      const nativeProxy = await makeProxy();
+      try {
+        account(stateDir(), { usage: { gemini5h: 0.4, geminiWeekly: 0.6 } });
+        account(accountDir("directacc"), {
+          usage: { gemini5h: 0.8, geminiWeekly: 0.9 },
+          label: "directacc",
+          proxy: `http://127.0.0.1:${directProxy.port}`,
+          token: freshToken,
+        });
+        account(accountDir("ultra"), {
+          usage: { gemini5h: 0.9, geminiWeekly: 1 },
+          label: "ultra",
+          proxy: `http://127.0.0.1:${nativeProxy.port}`,
+          nativeProbe: true,
+          token: freshToken,
+        });
+
+        const first = await launch({}, ["list"]);
+        expect(first.code).toBe(0);
+        const listed = JSON.parse(first.stdout).accounts;
+        expect(listed.map((a: { name: string; probeMode: string }) => [a.name, a.probeMode])).toEqual([
+          ["default", "direct"],
+          ["directacc", "direct"],
+          ["ultra", "native"],
+        ]);
+        expect(directProxy.connects).toContain("daily-cloudcode-pa.googleapis.com:443");
+        expect(nativeProxy.connects).toEqual([]);
+        expect(listed[2].quota.map((w: { label: string }) => w.label)).toContain("5h · Gemini");
+        expect(usageCalls().filter((line) => line.includes("account=ultra"))).toHaveLength(1);
+
+        const sixtySecondsAgo = Date.now() - 60_000;
+        for (const dir of [stateDir(), accountDir("ultra")]) {
+          const entry = JSON.parse(readFileSync(cacheFile(dir), "utf8"));
+          writeFileSync(cacheFile(dir), `${JSON.stringify({ ...entry, checkedAt: sixtySecondsAgo })}\n`, { mode: 0o600 });
+        }
+        const beforeSecond = usageCalls().length;
+        const second = await launch({}, ["list"]);
+        expect(second.code).toBe(0);
+        // `default` expired at 45 s (+1 /usage call); `ultra` stayed cached within 180 s (0 new calls, 0 curl connects).
+        expect(usageCalls().length).toBe(beforeSecond + 1);
+        expect(usageCalls().filter((line) => line.includes("account=ultra"))).toHaveLength(1);
+        expect(nativeProxy.connects).toEqual([]);
+      } finally {
+        await Promise.all([directProxy.server, nativeProxy.server].map((s) => new Promise((resolve) => s.close(resolve))));
+      }
+    });
   });
 
   it("lists every account with its sign-in state and quota", async () => {
@@ -962,6 +1039,46 @@ describe("agy-pool launcher", () => {
       expect(run.stderr).toContain(`proxy 127.0.0.1:${port} for account "fresh" does not work`);
       expect(existsSync(log) && readFileSync(log, "utf8").includes("--login")).toBe(false);
     });
+
+    it("persists a mode-0600 native-probe marker on login, with or without --proxy in any flag order", async () => {
+      const url = `http://pool-user:s3cret@127.0.0.1:${(server.address() as AddressInfo).port}`;
+
+      const solo = await launch({}, ["login", "solo", "--native-probe"]);
+      expect(solo.code).toBe(0);
+      expect(solo.stdout).toMatch(/args=acp --login/);
+      const soloMarker = path.join(accountDir("solo"), NATIVE_PROBE_FILE);
+      expect(lstatSync(soloMarker).isFile()).toBe(true);
+      expect(statSync(soloMarker).mode & 0o777).toBe(0o600);
+
+      const proxyFirst = await launch({}, ["login", "ultra", "--proxy", url, "--native-probe"]);
+      expect(proxyFirst.code).toBe(0);
+      expect(proxyFirst.stdout).toContain(`https_proxy=${url}`);
+      expect(statSync(path.join(accountDir("ultra"), NATIVE_PROBE_FILE)).mode & 0o777).toBe(0o600);
+
+      const nativeFirst = await launch({}, ["login", "ultra2", "--native-probe", "--proxy", url]);
+      expect(nativeFirst.code).toBe(0);
+      expect(nativeFirst.stdout).toContain(`https_proxy=${url}`);
+      expect(statSync(path.join(accountDir("ultra2"), NATIVE_PROBE_FILE)).mode & 0o777).toBe(0o600);
+
+      const listed = JSON.parse((await launch({}, ["list"])).stdout).accounts;
+      expect(listed.map((a: { name: string; probeMode: string }) => [a.name, a.probeMode])).toEqual([
+        ["default", "direct"],
+        ["solo", "native"],
+        ["ultra", "native"],
+        ["ultra2", "native"],
+      ]);
+
+      for (const bad of [
+        ["login", "bad1", "--unknown"],
+        ["login", "bad2", "--native-probe", "--native-probe"],
+        ["login", "bad3", "--proxy"],
+        ["login", "bad4", "--proxy", url, "--proxy", url],
+      ]) {
+        const failed = await launch({}, bad);
+        expect(failed.code).toBe(1);
+        expect(failed.stderr).toContain("usage `agy-pool login <name> [--proxy <url>] [--native-probe]`");
+      }
+    });
   });
 
   describe("account config sync", () => {
@@ -1080,6 +1197,7 @@ describe("accountCommand machine id", () => {
     dir,
     disabled: false,
     disabledReason: null,
+    probeMode: "direct",
     egress: { kind: "direct" },
   });
 
@@ -1106,5 +1224,41 @@ describe("accountCommand machine id", () => {
     const command = accountCommand(paths, usable("default", paths.agyStateDir), "agy", ["acp"]);
     expect(command.command).toBe("agy");
     expect(command.args).toEqual(["acp"]);
+  });
+});
+
+describe("setNativeProbe", () => {
+  let dir: string;
+  beforeEach(() => {
+    dir = mkdtempSync(path.join(tmpdir(), "agy-native-probe-"));
+  });
+  afterEach(() => rmSync(dir, { recursive: true, force: true }));
+
+  it("toggles the marker idempotently, clears cached quota, and ignores non-regular files", () => {
+    const marker = path.join(dir, NATIVE_PROBE_FILE);
+    const cache = path.join(dir, "agy-pool-quota-cache.json");
+    const acc = readPoolAccount("ultra" as AccountName, dir);
+    expect(acc.probeMode).toBe("direct");
+
+    writeFileSync(cache, "{}\n");
+    setNativeProbe(acc, true);
+    setNativeProbe(acc, true);
+    expect(existsSync(cache)).toBe(false);
+    expect(lstatSync(marker).isFile()).toBe(true);
+    expect(statSync(marker).mode & 0o777).toBe(0o600);
+    expect(readPoolAccount("ultra" as AccountName, dir).probeMode).toBe("native");
+
+    writeFileSync(cache, "{}\n");
+    setNativeProbe(acc, false);
+    setNativeProbe(acc, false);
+    expect(existsSync(cache)).toBe(false);
+    expect(existsSync(marker)).toBe(false);
+    expect(readPoolAccount("ultra" as AccountName, dir).probeMode).toBe("direct");
+
+    symlinkSync("/etc/hostname", marker);
+    expect(readPoolAccount("ultra" as AccountName, dir).probeMode).toBe("direct");
+    setNativeProbe(acc, true);
+    expect(lstatSync(marker).isSymbolicLink()).toBe(false);
+    expect(readPoolAccount("ultra" as AccountName, dir).probeMode).toBe("native");
   });
 });

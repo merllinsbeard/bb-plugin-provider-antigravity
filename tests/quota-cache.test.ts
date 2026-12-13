@@ -2,7 +2,7 @@ import { mkdtempSync, readdirSync, rmSync, statSync, writeFileSync } from "node:
 import { tmpdir } from "node:os";
 import path from "node:path";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
-import { QUOTA_CACHE_FILE, clearQuotaCache, readQuotaCache, writeQuotaCache } from "../src/pool/quota-cache.ts";
+import { NATIVE_READING_TTL_MS, QUOTA_CACHE_FILE, clearQuotaCache, readQuotaCache, writeQuotaCache } from "../src/pool/quota-cache.ts";
 import type { ProbeOutcome } from "../src/usage/types.ts";
 
 const T0 = 1_796_000_000_000;
@@ -44,6 +44,16 @@ describe("per-account quota cache", () => {
     writeQuotaCache(dir, failed, T0);
     expect(readQuotaCache(dir, T0 + 29_999)).toEqual(failed);
     expect(readQuotaCache(dir, T0 + 30_000)).toBeNull();
+  });
+
+  it("keeps a native-probe reading fresh for 180 s while failed probes stay at 30 s", () => {
+    writeQuotaCache(dir, ok, T0);
+    expect(readQuotaCache(dir, T0 + 45_000, NATIVE_READING_TTL_MS)).toEqual(ok);
+    expect(readQuotaCache(dir, T0 + 179_999, NATIVE_READING_TTL_MS)).toEqual(ok);
+    expect(readQuotaCache(dir, T0 + 180_000, NATIVE_READING_TTL_MS)).toBeNull();
+    writeQuotaCache(dir, failed, T0);
+    expect(readQuotaCache(dir, T0 + 29_999, NATIVE_READING_TTL_MS)).toEqual(failed);
+    expect(readQuotaCache(dir, T0 + 30_000, NATIVE_READING_TTL_MS)).toBeNull();
   });
 
   it("keeps nothing a probe learns without the network", () => {

@@ -13,6 +13,11 @@ export type AccountName = string & { readonly [accountNameBrand]: true };
 /** Marker file in an account folder that takes the account out of automatic picking (`agy-pool disable`). */
 export const DISABLED_FILE = "agy-pool-disabled";
 
+/** Marker file in an account folder that skips the direct quota API and probes only through `agy -p /usage`. */
+export const NATIVE_PROBE_FILE = "agy-pool-native-probe";
+
+export type ProbeMode = "direct" | "native";
+
 /**
  * Per-account machine id, bound read-only over `/etc/machine-id` inside the
  * account's sandbox so added accounts do not report the host's id (and
@@ -31,6 +36,7 @@ type AccountBase = {
   readonly disabled: boolean;
   /** First line of the marker file, when the owner gave a reason. */
   readonly disabledReason: string | null;
+  readonly probeMode: ProbeMode;
 };
 
 export type UsableAccount = AccountBase & { readonly egress: Route };
@@ -99,10 +105,35 @@ function readDisabled(dir: string): Pick<AccountBase, "disabled" | "disabledReas
   return { disabled: true, disabledReason: reason === "" ? null : reason };
 }
 
+function readProbeMode(dir: string): ProbeMode {
+  return isRegularFile(path.join(dir, NATIVE_PROBE_FILE)) ? "native" : "direct";
+}
+
 export function account(name: AccountName, dir: string): Account {
   const egress = readEgress(dir);
   const toggle = readDisabled(dir);
-  return egress.kind === "invalid" ? { name, dir, ...toggle, egress } : { name, dir, ...toggle, egress };
+  const probeMode = readProbeMode(dir);
+  return egress.kind === "invalid" ? { name, dir, ...toggle, probeMode, egress } : { name, dir, ...toggle, probeMode, egress };
+}
+
+/**
+ * Writes or removes the native-probe marker. Idempotent: enabling an already-native account and disabling a
+ * direct one both converge. Clears the account's cached quota so the next probe runs in the new mode.
+ */
+export function setNativeProbe(account: Account, enabled: boolean): void {
+  const file = path.join(account.dir, NATIVE_PROBE_FILE);
+  clearQuotaCache(account.dir);
+  if (!enabled) return rmSync(file, { force: true });
+  mkdirSync(account.dir, { recursive: true, mode: 0o700 });
+  const tmpFile = path.join(account.dir, `.${NATIVE_PROBE_FILE}.${process.pid}.${randomBytes(4).toString("hex")}.tmp`);
+  try {
+    writeFileSync(tmpFile, "", { mode: 0o600, flag: "wx" });
+    chmodSync(tmpFile, 0o600);
+    renameSync(tmpFile, file);
+  } catch (error) {
+    rmSync(tmpFile, { force: true });
+    throw error;
+  }
 }
 
 /**

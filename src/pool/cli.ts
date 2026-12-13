@@ -13,9 +13,11 @@ import {
   parseAccountName,
   poolPaths,
   setDisabled,
+  setNativeProbe,
   sharedGeminiConfigStatus,
   syncAccountConfig,
   type Account,
+  type AccountName,
   type Command,
 } from "./account.ts";
 import { PROXY_FILE, parseProxyUrl, type ProxyRoute } from "./egress.ts";
@@ -115,14 +117,36 @@ async function resolve(pidArg: string | undefined, rest: readonly string[]): Pro
   printPrefix({ ...command, env: { ...command.env, AGY_POOL_RESOLVED: resolution.account.name } });
 }
 
-const LOGIN_USAGE = "agy-pool: usage `agy-pool login <name> [--proxy <url>]`; a name is 1-16 of a-z, 0-9, _ and -.";
+const LOGIN_USAGE = "agy-pool: usage `agy-pool login <name> [--proxy <url>] [--native-probe]`; a name is 1-16 of a-z, 0-9, _ and -.";
 
-function prepareLogin(args: readonly string[]): void {
-  const [raw, flag, proxyArg, ...rest] = args;
+function parseLoginArgs(args: readonly string[]): {
+  readonly name: AccountName;
+  readonly proxy: ProxyRoute | null;
+  readonly nativeProbe: boolean;
+} {
+  const [raw, ...flags] = args;
   const name = parseAccountName(raw ?? "") ?? fail(LOGIN_USAGE);
-  if (rest.length > 0 || (flag !== undefined && (flag !== "--proxy" || proxyArg === undefined))) fail(LOGIN_USAGE);
+  let proxyArg: string | undefined;
+  let nativeProbe = false;
+  for (let i = 0; i < flags.length; i++) {
+    const flag = flags[i];
+    if (flag === "--proxy") {
+      if (proxyArg !== undefined || i + 1 >= flags.length) fail(LOGIN_USAGE);
+      proxyArg = flags[++i]!;
+    } else if (flag === "--native-probe") {
+      if (nativeProbe) fail(LOGIN_USAGE);
+      nativeProbe = true;
+    } else {
+      fail(LOGIN_USAGE);
+    }
+  }
   const proxy = proxyArg === undefined ? null : parseProxyUrl(proxyArg);
   if (proxy?.kind === "invalid") fail(`agy-pool: the proxy URL ${proxy.problem}.`);
+  return { name, proxy, nativeProbe };
+}
+
+function prepareLogin(args: readonly string[]): void {
+  const { name, proxy, nativeProbe } = parseLoginArgs(args);
   const agy = requireAgy();
   const dir = name === DEFAULT_ACCOUNT ? paths.agyStateDir : path.join(paths.accountsRoot, name);
   mkdirSync(dir, { recursive: true, mode: 0o700 });
@@ -132,6 +156,7 @@ function prepareLogin(args: readonly string[]): void {
     chmodSync(file, 0o600);
   }
   const account = readAccount(name, dir);
+  if (nativeProbe) setNativeProbe(account, true);
   if (!isUsable(account)) fail(`agy-pool: account "${name}" is unusable: ${account.egress.problem}`);
   syncAccountConfig(paths, account);
   if (account.egress.kind === "proxy") checkProxy(name, account.egress);
@@ -164,6 +189,7 @@ async function list(args: readonly string[]): Promise<void> {
         name: account.name,
         dir: account.dir,
         egress: describeEgress(account),
+        probeMode: account.probeMode,
         authenticated: isAuthenticated(account),
         disabled: account.disabled,
         ...(account.disabledReason === null ? {} : { disabledReason: account.disabledReason }),
