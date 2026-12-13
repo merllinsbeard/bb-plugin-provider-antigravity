@@ -21,6 +21,123 @@ import { z } from "zod";
 import { ANTIGRAVITY } from "./identity.ts";
 
 type ThreadResponse = PluginThreadEventPayloads["thread.failed"]["thread"];
+export type ProviderUsageSnapshot = Awaited<ReturnType<BbPluginApi["sdk"]["system"]["usageLimits"]>>;
+
+export type HandoffTarget = {
+  readonly providerId: string;
+  readonly model: string;
+  readonly reasoningLevel: string;
+};
+
+export type HandoffPick =
+  | { readonly kind: "target"; readonly target: HandoffTarget }
+  | { readonly kind: "all-exhausted"; readonly nearestReset: string | null };
+
+/**
+ * Parses a comma- or newline-separated list of `<providerId>/<model> <reasoningLevel>` entries,
+ * prepending `primary` when configured and deduplicating identical entries in order.
+ */
+export function parseHandoffTargets(primary: HandoffTarget, fallbacksRaw: string): HandoffTarget[] {
+  const out: HandoffTarget[] = [];
+  const seen = new Set<string>();
+  const push = (t: HandoffTarget) => {
+    const providerId = t.providerId.trim();
+    const model = t.model.trim();
+    const reasoningLevel = t.reasoningLevel.trim();
+    if (!providerId || !model || !reasoningLevel) return;
+    const key = `${providerId}/${model} ${reasoningLevel}`;
+    if (seen.has(key)) return;
+    seen.add(key);
+    out.push({ providerId, model, reasoningLevel });
+  };
+  push(primary);
+  for (const raw of fallbacksRaw.split(/[,\n]+/)) {
+    const line = raw.trim();
+    if (!line) continue;
+    const match = /^([^\s/]+)\/(\S+)\s+(\S+)$/.exec(line);
+    if (match === null) continue;
+    push({ providerId: match[1], model: match[2], reasoningLevel: match[3] });
+  }
+  return out;
+}
+
+function isAntigravity3pModel(model: string): boolean {
+  const lower = model.toLowerCase();
+  return lower.includes("claude") || lower.includes("gpt");
+}
+
+function isSameExhaustedBucket(
+  candidate: HandoffTarget,
+  sourceProviderId: string,
+  exhaustedFamily: string | null,
+): boolean {
+  if (candidate.providerId !== sourceProviderId) return false;
+  if (sourceProviderId !== ANTIGRAVITY.providerId) return true;
+  if (exhaustedFamily === null) return true;
+  const exhausted3p = /claude|gpt|3p/i.test(exhaustedFamily);
+  return exhausted3p === isAntigravity3pModel(candidate.model);
+}
+
+type UsageWindow = {
+  readonly id?: string;
+  readonly label: string;
+  readonly usedPercent: number;
+  readonly resetsAt: string | null;
+  readonly model?: string | null;
+};
+
+function matchingUsageWindows(providerId: string, model: string, windows: readonly UsageWindow[]): readonly UsageWindow[] {
+  if (providerId === ANTIGRAVITY.providerId) {
+    const want3p = isAntigravity3pModel(model);
+    return windows.filter((w) => {
+      const tag = `${w.id ?? ""} ${w.label}`;
+      const is3p = /3p|claude|gpt/i.test(tag);
+      return want3p ? is3p : !is3p && /gemini/i.test(tag);
+    });
+  }
+  const lowerModel = model.toLowerCase();
+  // Unscoped windows gate every model on the account; model-scoped windows gate only their matching model.
+  return windows.filter((w) => w.model === undefined || w.model === null || lowerModel.includes(w.model.toLowerCase()));
+}
+
+function earliestIso(values: readonly (string | null | undefined)[]): string | null {
+  let best: { iso: string; ms: number } | null = null;
+  for (const iso of values) {
+    if (typeof iso !== "string") continue;
+    const ms = Date.parse(iso);
+    if (Number.isNaN(ms)) continue;
+    if (best === null || ms < best.ms) best = { iso, ms };
+  }
+  return best?.iso ?? null;
+}
+
+/**
+ * Picks the first target in `candidates` that is not the exhausted source bucket and has headroom in `usage`.
+ * Fails open to the first non-same-bucket candidate when `usage` is null (usage lookup unavailable).
+ * Returns `all-exhausted` only when live usage confirms every eligible candidate is unavailable or at 100%.
+ */
+export function pickHandoffTarget(
+  candidates: readonly HandoffTarget[],
+  usage: ProviderUsageSnapshot | null,
+  sourceProviderId: string,
+  exhaustedFamily: string | null,
+): HandoffPick | null {
+  const eligible = candidates.filter((c) => !isSameExhaustedBucket(c, sourceProviderId, exhaustedFamily));
+  if (eligible.length === 0) return null;
+  if (usage === null) return { kind: "target", target: eligible[0] };
+
+  const exhaustedResets: (string | null)[] = [];
+  for (const candidate of eligible) {
+    const entry = usage[candidate.providerId];
+    if (entry === undefined || entry.status === "error") return { kind: "target", target: candidate };
+    if (entry.status !== "ok") continue;
+    const relevant = matchingUsageWindows(candidate.providerId, candidate.model, entry.windows as readonly UsageWindow[]);
+    const blocked = relevant.filter((w) => w.usedPercent >= 100);
+    if (blocked.length === 0) return { kind: "target", target: candidate };
+    for (const w of blocked) exhaustedResets.push(w.resetsAt);
+  }
+  return { kind: "all-exhausted", nearestReset: earliestIso(exhaustedResets) };
+}
 
 /** The pool's words when no account has room for a family (`src/pool/launcher.ts`), as the relay fails the turn with them. */
 const POOL_EXHAUSTED = /agy-pool: every Antigravity account is out of (?:(\S.*?) )?quota\.(?: The nearest reset is (\S+) \(account "[^"]*"\)\.)?/;
@@ -49,14 +166,16 @@ export function waitsForReset(exhaustion: PoolExhaustion, failedAtMs: number, ha
   return !Number.isNaN(resetsAtMs) && resetsAtMs - failedAtMs <= handoffAfterMinutes * 60_000;
 }
 
-/** A thread the owner works in directly: visible, top level, not started by a plugin. */
+/** A thread the owner works in directly on Antigravity: visible, top level, not started by a plugin. */
 export function isOwnerThread(thread: Pick<ThreadResponse, "providerId" | "parentThreadId" | "visibility" | "originPluginId">): boolean {
-  return (
-    thread.providerId === ANTIGRAVITY.providerId &&
-    thread.parentThreadId === null &&
-    thread.visibility === "visible" &&
-    thread.originPluginId === null
-  );
+  return thread.providerId === ANTIGRAVITY.providerId && isVisibleTopLevelOwnerThread(thread);
+}
+
+/** Any visible, top-level thread the owner works in directly (not a child or plugin-spawned thread). */
+export function isVisibleTopLevelOwnerThread(
+  thread: Pick<ThreadResponse, "parentThreadId" | "visibility" | "originPluginId">,
+): boolean {
+  return thread.parentThreadId === null && thread.visibility === "visible" && thread.originPluginId === null;
 }
 
 /**
@@ -100,6 +219,7 @@ function mentionText(thread: ThreadResponse, lead: string, rest: string) {
 }
 
 function continuationInput(thread: ThreadResponse, exhaustion: PoolExhaustion) {
+  const provider = thread.providerId === ANTIGRAVITY.providerId ? "every Antigravity account" : thread.providerId;
   const quota = exhaustion.family === null ? "quota" : `${exhaustion.family} quota`;
   const reset = exhaustion.resetsAt === null ? "" : ` until ${exhaustion.resetsAt}`;
   return [
@@ -107,7 +227,7 @@ function continuationInput(thread: ThreadResponse, exhaustion: PoolExhaustion) {
       thread,
       "Continue from ",
       "\n\n" +
-        `That thread stopped because every Antigravity account is out of ${quota}${reset}; ` +
+        `That thread stopped because ${provider} is out of ${quota}${reset}; ` +
         "finish its last task here without redoing work it already finished.",
     ),
   ];
@@ -196,12 +316,13 @@ async function forwardToSuccessor(
   await bb.sdk.threads.updatePluginMetadata({ threadId: thread.id, set: { [RECORD_KEY]: { failureEventId: failure.id, successorThreadId } } });
   if (senderThreadId === successorThreadId) return true;
   if (!Array.isArray(input)) return false;
+  const provider = thread.providerId === ANTIGRAVITY.providerId ? "Antigravity" : thread.providerId;
   try {
     await bb.sdk.threads.send({
       threadId: successorThreadId,
       mode: "queue-if-active",
       input: [
-        mentionText(thread, "Forwarded from ", " because that thread is out of Antigravity quota; the message it could not take follows."),
+        mentionText(thread, "Forwarded from ", ` because that thread is out of ${provider} quota; the message it could not take follows.`),
         ...input,
       ],
     });
@@ -209,7 +330,7 @@ async function forwardToSuccessor(
     bb.log.warn(`Could not forward the failed turn of ${thread.id} to ${successorThreadId}: ${(error as Error).message}`);
     return false;
   }
-  bb.log.info(`Thread ${thread.id} is still out of Antigravity quota; forwarded its failed turn to ${successorThreadId}.`);
+  bb.log.info(`Thread ${thread.id} is still out of ${provider} quota; forwarded its failed turn to ${successorThreadId}.`);
   return true;
 }
 
@@ -231,9 +352,20 @@ async function movePinAndSettle(bb: BbPluginApi, thread: ThreadResponse, success
  * bb's own error notification opens the failed thread, which shows only the pool's error. On 25.11 the owner read it
  * there and started the same task by hand next to the running successor, so a second notification opens the successor.
  */
-async function announce(bb: BbPluginApi, thread: ThreadResponse, exhaustion: PoolExhaustion, successorId: string): Promise<void> {
+async function announce(
+  bb: BbPluginApi,
+  thread: ThreadResponse,
+  exhaustion: PoolExhaustion,
+  successorId: string,
+  target: HandoffTarget,
+): Promise<void> {
+  const isAntigravity = thread.providerId === ANTIGRAVITY.providerId;
+  const provider = isAntigravity ? "Every Antigravity account" : thread.providerId;
   const quota = exhaustion.family === null ? "quota" : `${exhaustion.family} quota`;
   const reset = exhaustion.resetsAt === null ? "" : ` until ${exhaustion.resetsAt.slice(0, 10)} ${exhaustion.resetsAt.slice(11, 16)} UTC`;
+  const body = isAntigravity
+    ? `Every Antigravity account is out of ${quota}${reset}. The task goes on in a new thread; open it from here.`
+    : `${provider} is out of ${quota}${reset}. Continuing on ${target.providerId}/${target.model} (${target.reasoningLevel}); open it from here.`;
   try {
     const { channels } = await bb.sdk.plugins.callRpc({
       pluginId: "push-notifications",
@@ -241,7 +373,7 @@ async function announce(bb: BbPluginApi, thread: ThreadResponse, exhaustion: Poo
       input: {
         // bb cuts the title at 80 characters, so the prefix stays short.
         title: `Continues: ${thread.title ?? thread.titleFallback ?? thread.id}`,
-        body: `Every Antigravity account is out of ${quota}${reset}. The task goes on in a new thread; open it from here.`,
+        body,
         threadId: successorId,
       },
       outputSchema: z.object({ ok: z.literal(true), channels: z.array(z.string()) }),
@@ -251,6 +383,57 @@ async function announce(bb: BbPluginApi, thread: ThreadResponse, exhaustion: Poo
     // The successor already runs; a missing notification channel must not undo or repeat the hand-off.
     bb.log.warn(`Could not announce the hand-off of ${thread.id} to ${successorId}: ${(error as Error).message}`);
   }
+}
+
+async function announceAllExhausted(bb: BbPluginApi, thread: ThreadResponse, nearestReset: string | null): Promise<void> {
+  const reset = nearestReset === null ? "" : ` Nearest reset: ${nearestReset.slice(0, 10)} ${nearestReset.slice(11, 16)} UTC.`;
+  try {
+    await bb.sdk.plugins.callRpc({
+      pluginId: "push-notifications",
+      method: "notifications.send",
+      input: {
+        title: `All quotas exhausted: ${thread.title ?? thread.titleFallback ?? thread.id}`,
+        body: `Every configured hand-off provider is currently unavailable or out of quota.${reset}`,
+        threadId: thread.id,
+      },
+      outputSchema: z.object({ ok: z.literal(true), channels: z.array(z.string()) }),
+    });
+  } catch (error) {
+    bb.log.warn(`Could not announce all-exhausted state of ${thread.id}: ${(error as Error).message}`);
+  }
+}
+
+const providerRetryDecisionSchema = z
+  .object({
+    requestId: z.string(),
+    decision: z.object({ kind: z.enum(["decline", "retry"]), reason: z.string() }),
+  })
+  .nullable();
+
+async function waitForProviderRetryDecline(
+  bb: BbPluginApi,
+  threadId: string,
+  requestId: string,
+  pollDelaysMs: readonly number[] = [0, 250, 500, 1000, 2000, 3000, 5000],
+): Promise<boolean> {
+  for (const delay of pollDelaysMs) {
+    if (delay > 0) await new Promise((resolve) => setTimeout(resolve, delay));
+    try {
+      const result = await bb.sdk.plugins.callRpc({
+        pluginId: "provider-retry",
+        method: "decision.get",
+        input: { threadId },
+        outputSchema: providerRetryDecisionSchema,
+      });
+      if (result !== null && result.requestId === requestId) {
+        return result.decision.kind === "decline";
+      }
+    } catch {
+      return false;
+    }
+  }
+  bb.log.info(`Timed out waiting for provider-retry decision on ${threadId} (${requestId}); skipping external hand-off.`);
+  return false;
 }
 
 /**
@@ -276,12 +459,28 @@ export function registerQuotaHandoff(bb: BbPluginApi) {
     quotaHandoffProvider: { type: "string", label: "Hand-off provider", default: "claude-code" },
     quotaHandoffModel: { type: "string", label: "Hand-off model", default: "claude-opus-5-5" },
     quotaHandoffReasoning: { type: "string", label: "Hand-off reasoning level", default: "medium" },
+    quotaHandoffFallbacks: {
+      type: "string",
+      label: "Hand-off fallback chain",
+      description:
+        "Optional comma-separated `<providerId>/<model> <reasoningLevel>` targets tried in order after the primary target above when live usage shows a target is out of quota.",
+      default: "",
+    },
+    quotaHandoffAllProviders: {
+      type: "boolean",
+      label: "Hand off Claude/Codex owner threads on declined quota limits",
+      description:
+        "When enabled, also hands off visible top-level threads on other providers (Claude Code, Codex) after a rate-limit failure that provider-retry declined.",
+      default: false,
+    },
   });
   // One failure of a thread is settled at a time: bb announces a failure more than once, and the retry listener asks for
   // the hand-off of a failure this listener left to it. The metadata record turns the later ones into no-ops.
   const settling = new Map<string, Promise<void>>();
-  const settle = (thread: ThreadResponse, shortPauseWaits: boolean): Promise<void> => {
-    const current = (settling.get(thread.id) ?? Promise.resolve()).catch(() => undefined).then(() => settleFailure(thread, shortPauseWaits));
+  const settle = (thread: ThreadResponse, shortPauseWaits: boolean, externalExhaustion?: PoolExhaustion): Promise<void> => {
+    const current = (settling.get(thread.id) ?? Promise.resolve())
+      .catch(() => undefined)
+      .then(() => settleFailure(thread, shortPauseWaits, externalExhaustion));
     settling.set(thread.id, current);
     const forget = () => {
       if (settling.get(thread.id) === current) settling.delete(thread.id);
@@ -290,7 +489,17 @@ export function registerQuotaHandoff(bb: BbPluginApi) {
     return current;
   };
 
-  async function settleFailure(thread: ThreadResponse, shortPauseWaits: boolean): Promise<void> {
+  async function readLiveUsage(): Promise<ProviderUsageSnapshot | null> {
+    if (typeof bb.sdk.system?.usageLimits !== "function") return null;
+    try {
+      return await bb.sdk.system.usageLimits({});
+    } catch (error) {
+      bb.log.warn(`Could not read live provider usage before hand-off; failing open to first target: ${(error as Error).message}`);
+      return null;
+    }
+  }
+
+  async function settleFailure(thread: ThreadResponse, shortPauseWaits: boolean, externalExhaustion?: PoolExhaustion): Promise<void> {
     const config = await settings.get();
     if (!config.quotaHandoff) return;
     // The newest of these is what failed this turn: a prompt error is provider/error (agy-pool's text in `detail`), a
@@ -303,7 +512,8 @@ export function registerQuotaHandoff(bb: BbPluginApi) {
     });
     if (failure === undefined || failure.type === "client/turn/requested") return;
     const data = failure.data as { message?: unknown; detail?: unknown };
-    const exhaustion = parsePoolExhaustion([data.message, data.detail].filter((part) => typeof part === "string").join("\n"));
+    const exhaustion =
+      externalExhaustion ?? parsePoolExhaustion([data.message, data.detail].filter((part) => typeof part === "string").join("\n"));
     if (exhaustion === null) return;
     const record = readRecord(await bb.sdk.threads.getPluginMetadata({ threadId: thread.id }));
     if (record?.failureEventId === failure.id) return;
@@ -315,23 +525,48 @@ export function registerQuotaHandoff(bb: BbPluginApi) {
       return;
     }
     if (shortPauseWaits && successorThreadId === null && waitsForReset(exhaustion, failure.createdAt, config.quotaHandoffAfterMinutes)) return;
+
+    const candidates = parseHandoffTargets(
+      { providerId: config.quotaHandoffProvider, model: config.quotaHandoffModel, reasoningLevel: config.quotaHandoffReasoning },
+      config.quotaHandoffFallbacks,
+    );
+    const usage = await readLiveUsage();
+    const pick = pickHandoffTarget(candidates, usage, thread.providerId, exhaustion.family);
+    if (pick === null) {
+      bb.log.warn(`Thread ${thread.id} ran out of quota, but no eligible hand-off target is configured.`);
+      return;
+    }
+    if (pick.kind === "all-exhausted") {
+      await bb.sdk.threads.updatePluginMetadata({
+        threadId: thread.id,
+        set: { [RECORD_KEY]: { failureEventId: failure.id, successorThreadId: null } },
+      });
+      bb.log.warn(`Thread ${thread.id} ran out of quota and every configured hand-off provider is also exhausted.`);
+      await announceAllExhausted(bb, thread, earliestIso([pick.nearestReset, exhaustion.resetsAt]));
+      return;
+    }
+    const { target } = pick;
+
     const execution = await bb.sdk.threads.defaultExecutionOptions({ threadId: thread.id });
     // Claim the failure right before spawning: a crash between the two loses one hand-off rather than doubling it.
     await bb.sdk.threads.updatePluginMetadata({
       threadId: thread.id,
       set: { [RECORD_KEY]: { failureEventId: failure.id, successorThreadId: null } },
     });
+    const isCodex = target.providerId === "codex";
     const successor = await bb.sdk.threads.spawn({
       projectId: thread.projectId,
       environment: thread.environmentId === null ? { type: "project-default" } : { type: "reuse", environmentId: thread.environmentId },
-      providerId: config.quotaHandoffProvider,
-      model: config.quotaHandoffModel,
-      reasoningLevel: config.quotaHandoffReasoning,
+      providerId: target.providerId,
+      model: target.model,
+      reasoningLevel: target.reasoningLevel,
+      ...(isCodex ? { serviceTier: "default" } : {}),
       ...(execution === null ? {} : { permissionMode: execution.permissionMode }),
       executionInputSources: {
         providerId: "explicit",
         model: "explicit",
         reasoningLevel: "explicit",
+        ...(isCodex ? { serviceTier: "explicit" as const } : {}),
         ...(execution === null ? {} : { permissionMode: "explicit" as const }),
       },
       input: continuationInput(thread, exhaustion),
@@ -344,13 +579,29 @@ export function registerQuotaHandoff(bb: BbPluginApi) {
       threadId: thread.id,
       set: { [RECORD_KEY]: { failureEventId: failure.id, successorThreadId: successor.id } },
     });
-    bb.log.info(`Thread ${thread.id} ran out of Antigravity quota; continued in ${successor.id}.`);
-    await announce(bb, thread, exhaustion, successor.id);
+    bb.log.info(`Thread ${thread.id} ran out of ${thread.providerId} quota; continued in ${successor.id} on ${target.providerId}/${target.model} (${target.reasoningLevel}).`);
+    await announce(bb, thread, exhaustion, successor.id, target);
     await movePinAndSettle(bb, thread, successor.id);
   }
 
   bb.events.on("thread.failed", async ({ thread }) => {
     if (isOwnerThread(thread)) await settle(thread, true);
+  });
+
+  bb.events.on("turn.failed", async (event) => {
+    const config = await settings.get();
+    if (!config.quotaHandoff || !config.quotaHandoffAllProviders) return;
+    if (event.errorInfo?.category !== "rate-limit") return;
+    let thread: ThreadResponse;
+    try {
+      thread = await bb.sdk.threads.get({ threadId: event.threadId });
+    } catch {
+      return;
+    }
+    if (thread.providerId === ANTIGRAVITY.providerId || !isVisibleTopLevelOwnerThread(thread)) return;
+    const declined = await waitForProviderRetryDecline(bb, thread.id, event.requestId);
+    if (!declined) return;
+    await settle(thread, false, { family: null, resetsAt: null });
   });
   return {
     get: () => settings.get(),
