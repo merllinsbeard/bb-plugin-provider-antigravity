@@ -403,6 +403,27 @@ async function announceAllExhausted(bb: BbPluginApi, thread: ThreadResponse, nea
   }
 }
 
+const chiefOfStaffDotSchema = z.object({ threadId: z.string().nullable() });
+
+async function isChiefOfStaffThread(bb: BbPluginApi, threadId: string): Promise<boolean> {
+  if (typeof bb.sdk.plugins?.callRpc !== "function") return false;
+  try {
+    const result = await bb.sdk.plugins.callRpc({
+      pluginId: "chief-of-staff",
+      method: "dot",
+      input: {},
+      outputSchema: chiefOfStaffDotSchema,
+    });
+    return result?.threadId === threadId;
+  } catch (error) {
+    if (!(error instanceof BbHttpError && error.status === 404)) {
+      const message = error instanceof Error ? error.message : String(error);
+      bb.log.debug(`Could not query chief-of-staff dot RPC; proceeding with normal hand-off: ${message}`);
+    }
+    return false;
+  }
+}
+
 const providerRetryDecisionSchema = z
   .object({
     requestId: z.string(),
@@ -525,6 +546,16 @@ export function registerQuotaHandoff(bb: BbPluginApi) {
       return;
     }
     if (shortPauseWaits && successorThreadId === null && waitsForReset(exhaustion, failure.createdAt, config.quotaHandoffAfterMinutes)) return;
+
+    if (await isChiefOfStaffThread(bb, thread.id)) {
+      await bb.sdk.threads.updatePluginMetadata({
+        threadId: thread.id,
+        set: { [RECORD_KEY]: { failureEventId: failure.id, successorThreadId: null } },
+      });
+      bb.log.info(`Thread ${thread.id} is the chief-of-staff Dot thread; keeping it in place instead of spawning a hand-off successor.`);
+      await announceAllExhausted(bb, thread, exhaustion.resetsAt);
+      return;
+    }
 
     const candidates = parseHandoffTargets(
       { providerId: config.quotaHandoffProvider, model: config.quotaHandoffModel, reasoningLevel: config.quotaHandoffReasoning },

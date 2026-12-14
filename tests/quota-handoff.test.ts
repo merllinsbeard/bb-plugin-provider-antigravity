@@ -21,6 +21,7 @@ type Setup = {
   usage?: Record<string, unknown> | (() => Promise<Record<string, unknown>>);
   /** Response returned by `provider-retry` `decision.get` RPC. */
   retryDecision?: (input: unknown) => Promise<unknown>;
+  chiefDot?: () => Promise<unknown>;
   /** Extra thread records returned by `threads.get`. */
   threads?: Record<string, Partial<Parameters<typeof makeThreadResponse>[0]>>;
   /** What the push-notifications plugin does with a notification; it answers ok by default. */
@@ -39,6 +40,7 @@ function host({
   logs = {},
   usage,
   retryDecision,
+  chiefDot,
   threads = {},
   notify = async () => ({ ok: true, channels: ["mobile"] }),
   sidebar = async () => ({ ok: true }),
@@ -147,6 +149,9 @@ function host({
           }
           if (pluginId === "provider-retry" && method === "decision.get") {
             return retryDecision ? retryDecision(input) : null;
+          }
+          if (pluginId === "chief-of-staff" && method === "dot") {
+            return chiefDot ? chiefDot() : { threadId: null };
           }
           notifications.push({ pluginId, method, input });
           return notify(input);
@@ -692,5 +697,61 @@ describe("quota hand-off", () => {
     );
     const pick = pickHandoffTarget(targets, null, "antigravity", "Claude/GPT");
     expect(pick).toEqual({ kind: "target", target: { providerId: "antigravity", model: "gemini-4-neon", reasoningLevel: "high" } });
+  });
+
+  it("keeps the chief-of-staff Dot thread in place on exhaustion, notifies once, and stays idempotent", async () => {
+    const { harness, fail, spawns, settled, pinned, notifications, metadata } = host({
+      errors: { thr_dot: { id: "evt_1", message: POOL_OUT } },
+      chiefDot: async () => ({ threadId: "thr_dot" }),
+    });
+    expect(await fail({ id: "thr_dot", title: "Dot", pinnedAt: 1 })).toEqual({ errors: [] });
+
+    expect(spawns()).toHaveLength(0);
+    expect(settled).toEqual([]);
+    expect(pinned).toEqual([]);
+    expect(metadata.get("thr_dot")).toEqual({ quotaHandoff: { failureEventId: "evt_1", successorThreadId: null } });
+    expect(notifications).toEqual([
+      {
+        pluginId: "push-notifications",
+        method: "notifications.send",
+        input: {
+          title: "All quotas exhausted: Dot",
+          body: "Every configured hand-off provider is currently unavailable or out of quota. Nearest reset: 2026-11-25 15:02 UTC.",
+          threadId: "thr_dot",
+        },
+      },
+    ]);
+
+    await fail({ id: "thr_dot", title: "Dot", pinnedAt: 1 });
+    await harness.lifecycle.reload((next) => {
+      registerQuotaHandoff(next);
+    });
+    await fail({ id: "thr_dot", title: "Dot", pinnedAt: 1 });
+    expect(spawns()).toHaveLength(0);
+    expect(notifications).toHaveLength(1);
+  });
+
+  it("hands off normally when chief-of-staff dot RPC names a different thread", async () => {
+    const { fail, spawns, settled, notifications } = host({
+      errors,
+      chiefDot: async () => ({ threadId: "thr_other" }),
+    });
+    expect(await fail({ id: "thr_src", title: "Regular task" })).toEqual({ errors: [] });
+
+    expect(spawns()).toHaveLength(1);
+    expect(settled).toEqual(["thr_src"]);
+    expect(notifications).toHaveLength(1);
+    expect(notifications[0].input.threadId).toBe("thr_next1");
+  });
+
+  it("fails open to normal hand-off when chief-of-staff dot RPC throws or is unavailable", async () => {
+    const { fail, spawns, settled } = host({
+      errors,
+      chiefDot: async () => Promise.reject(new Error("plugin chief-of-staff is disabled")),
+    });
+    expect(await fail({ id: "thr_src", title: "Regular task" })).toEqual({ errors: [] });
+
+    expect(spawns()).toHaveLength(1);
+    expect(settled).toEqual(["thr_src"]);
   });
 });
