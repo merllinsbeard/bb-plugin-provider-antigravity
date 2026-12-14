@@ -21,7 +21,6 @@ type Setup = {
   usage?: Record<string, unknown> | (() => Promise<Record<string, unknown>>);
   /** Response returned by `provider-retry` `decision.get` RPC. */
   retryDecision?: (input: unknown) => Promise<unknown>;
-  /** Response returned by `chief-of-staff` `dot` RPC. */
   chiefDot?: () => Promise<unknown>;
   /** Extra thread records returned by `threads.get`. */
   threads?: Record<string, Partial<Parameters<typeof makeThreadResponse>[0]>>;
