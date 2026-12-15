@@ -13,6 +13,7 @@ import {
   account as readPoolAccount,
   accountCommand,
   ensureMachineId,
+  disableForVerification,
   poolPaths,
   setNativeProbe,
   type AccountName,
@@ -684,6 +685,35 @@ describe("agy-pool launcher", () => {
 
   describe("disable and enable", () => {
     const marker = () => path.join(accountDir("alt"), "agy-pool-disabled");
+
+    const recheck = ["recheck", "alt", "gemini-4-neon-high"];
+
+    it("rechecks only automatic verification pauses and requires a correct reply", async () => {
+      account(accountDir("alt"), { label: "alt", print: "verify" });
+      const alt = readPoolAccount(name("alt"), accountDir("alt"));
+      await launch({}, recheck);
+      expect(existsSync(marker())).toBe(false);
+      disableForVerification(alt);
+      const original = readFileSync(marker(), "utf8");
+      expect((await launch({}, recheck)).code).toBe(0);
+      expect(readFileSync(marker(), "utf8")).toBe(original);
+      rmSync(path.join(alt.dir, "fake-print"));
+      await launch({}, recheck);
+      expect(readFileSync(marker(), "utf8")).toBe(original);
+      const env = { AGY_FAKE_RECHECK: "1" };
+      expect((await launch(env, recheck)).code).toBe(0);
+      expect(existsSync(marker())).toBe(false);
+      await launch({}, ["disable", "alt", "verification required"]);
+      await launch(env, recheck);
+      expect(readFileSync(marker(), "utf8").trim()).toBe("verification required");
+    });
+
+    it("preserves a manual pause made during a successful probe", async () => {
+      account(accountDir("alt"), { label: "alt" });
+      disableForVerification(readPoolAccount(name("alt"), accountDir("alt")));
+      expect((await launch({ AGY_FAKE_RECHECK: "1", AGY_FAKE_PAUSE: launcher }, recheck)).code).toBe(0);
+      expect(readFileSync(marker(), "utf8").trim()).toBe("manual");
+    });
 
     it("takes an account out of picking until it is enabled again, and shows it in the list", async () => {
       account(accountDir("alt"), { usage: { gemini5h: 1, geminiWeekly: 1 }, label: "alt" });

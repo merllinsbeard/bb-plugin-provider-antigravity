@@ -72,6 +72,7 @@ Supported proxy schemes: `http://`, `https://`, and `socks5://` (credentials all
 ./bin/agy-pool stats --since 7d        # token and prompt-cache usage; add --json for JSON
 ./bin/agy-pool disable acc2 "reason"   # take an account out of automatic picking
 ./bin/agy-pool enable acc2
+./bin/agy-pool recheck acc2 gemini-4-neon-high  # resume only after a successful verification retry
 ```
 
 `list` prints JSON with every account's sign-in state, `disabled` flag, egress route (`direct`, `proxy host:port`, or `unusable`), `probeMode` (`direct` or `native`), bound and live thread counts, and live quota windows; it probes all enabled accounts at once and never probes a disabled one. Each account keeps its last probe for 45 s (180 s for `native` probe mode, 30 s for a failed probe) in its own folder, shared by `list`, the usage panel and thread starts; `list --refresh` measures again. `sync` propagates `settings.json` from the default account to every added pool account, gives each added account its own machine id, and migrates any unshared conversation folders without touching auth tokens or proxy files.
