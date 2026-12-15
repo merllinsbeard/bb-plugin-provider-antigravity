@@ -13,6 +13,7 @@ import {
   parseAccountName,
   poolPaths,
   setDisabled,
+  verificationPause,
   setNativeProbe,
   sharedGeminiConfigStatus,
   syncAccountConfig,
@@ -225,16 +226,37 @@ function syncAll(): void {
   process.stdout.write(`${JSON.stringify({ sharedRoot, sharedFiles: sharedGeminiConfigStatus(home), accounts }, null, 2)}\n`);
 }
 
+function recheck(name: string | undefined, model: string | undefined): void {
+  if (!name || !model) fail("Usage: agy-pool recheck <account> <model>");
+  const account = listAccounts(paths).find((candidate) => candidate.name === name) ?? fail("Unknown account");
+  const pause = verificationPause(account);
+  if (!pause) return;
+  if (!isUsable(account) || !isAuthenticated(account)) fail("Account unavailable");
+  const probe = accountCommand(paths, account, requireAgy(), [
+    "-p", "Reply with only the result of 237+412. Do not use tools.", "--model", model, "--print-timeout", "45s",
+  ]);
+  const result = spawnSync(probe.command, probe.args, {
+    env: { ...process.env, ...probe.env }, encoding: "utf8", timeout: 60_000, killSignal: "SIGKILL",
+  });
+  if (result.status !== 0 || result.stdout.trim() !== "649") {
+    process.stdout.write("Probe did not confirm access. Account remains paused.\n");
+    return;
+  }
+  const commit = spawnSync("flock", [import.meta.dirname, process.execPath, import.meta.filename, "resume-if-unchanged", name, pause], { stdio: "inherit" });
+  if (commit.status !== 0) fail("Could not resume account");
+}
+
 const TOGGLE_USAGE = "agy-pool: usage `agy-pool disable <name> [reason...]` or `agy-pool enable <name>`.";
 
 /** `disable <name> [reason...]` and `enable <name>`: take an account out of automatic picking, or put it back. */
-function toggle(disabled: boolean, args: readonly string[]): void {
+function toggle(disabled: boolean, args: readonly string[], expectedPause?: string): void {
   const [raw, ...words] = args;
   const name = parseAccountName(raw ?? "") ?? fail(TOGGLE_USAGE);
   if (!disabled && words.length > 0) fail(TOGGLE_USAGE);
   const account =
     listAccounts(paths).find((candidate) => candidate.name === name) ??
     fail(`agy-pool: no account named "${name}". \`agy-pool list\` shows the pool.`);
+  if (expectedPause !== undefined && verificationPause(account) !== expectedPause) return;
   const reason = words.join(" ").trim() || null;
   setDisabled(account, disabled, reason);
   const after = readAccount(account.name, account.dir);
@@ -259,6 +281,12 @@ switch (command) {
     break;
   case "stats":
     stats(arg === undefined ? [] : [arg, ...more]);
+    break;
+  case "recheck":
+    recheck(arg, more[0]);
+    break;
+  case "resume-if-unchanged":
+    if (arg && more[0]) toggle(false, [arg], more[0]);
     break;
   case "disable":
   case "enable":

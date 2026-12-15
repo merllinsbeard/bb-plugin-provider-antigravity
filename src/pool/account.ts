@@ -149,13 +149,19 @@ export function setDisabled(account: Account, disabled: boolean, reason: string 
   chmodSync(file, 0o600);
 }
 
-/**
- * Disables an account Google refuses with 403 VALIDATION_REQUIRED: it serves nothing until its owner verifies it in a
- * browser and runs `agy-pool enable`. A marker that already exists wins, so the owner's own reason stays and callers
- * that hit the wall together write it once.
- */
+function verificationReason(name: AccountName, timestamp: string): string {
+  return `verification required (auto-disabled ${timestamp}): verify ${name} in a browser, then run agy-pool enable ${name}`;
+}
+
+export function verificationPause(account: Account): string | null {
+  const timestamp = account.disabledReason?.match(/auto-disabled (\S+)\)/)?.[1];
+  if (!timestamp || !Number.isFinite(Date.parse(timestamp))) return null;
+  const expected = verificationReason(account.name, new Date(timestamp).toISOString());
+  return account.disabledReason === expected ? expected : null;
+}
+
 export function disableForVerification(account: Account, now: Date = new Date()): void {
-  const reason = `verification required (auto-disabled ${now.toISOString()}): verify ${account.name} in a browser, then run agy-pool enable ${account.name}`;
+  const reason = verificationReason(account.name, now.toISOString());
   clearQuotaCache(account.dir);
   try {
     writeFileSync(path.join(account.dir, DISABLED_FILE), `${reason}\n`, { mode: 0o600, flag: "wx" });
