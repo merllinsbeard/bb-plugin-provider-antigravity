@@ -347,6 +347,18 @@ describe("exhaustion marks", () => {
     expect(isMarkStale(mark, live(0.004, { "5h": at(5 * HOUR - 334), weekly: at(100 * HOUR) }), "gemini")).toBe(false);
   });
 
+  it("requires at least 80% left in every Gemini window matching the mark", () => {
+    const mark = at(5 * HOUR);
+    const resets = { "5h": mark, weekly: mark };
+    expect(isMarkStale(mark, live(0.799, resets), "gemini")).toBe(false);
+    expect(isMarkStale(mark, live(0.8, resets), "gemini")).toBe(true);
+  });
+
+  it("keeps a matching Claude/GPT mark even with full windows", () => {
+    const full = quota({ gemini5h: 1, geminiWeekly: 1, other5h: 1, otherWeekly: 1 });
+    expect(isMarkStale(RESET_WEEK, full, "3p")).toBe(false);
+  });
+
   it("calls a mark stale once Google reset the window early and every live reset moved days away", () => {
     // 26.11 default/acc3/acc5: marks for 30.11, live weekly reset 03.12 with the window full again.
     expect(isMarkStale(at(4 * 24 * HOUR), live(1, { "5h": at(5 * HOUR), weekly: at(7 * 24 * HOUR) }), "gemini")).toBe(true);
@@ -536,6 +548,19 @@ describe("agy-pool launcher", () => {
       expect(run.code).toBe(0);
       expect(resolvedAccount(run.stdout)).toBe("acc3");
       expect(marks()).toEqual({ default: { gemini: refusal }, acc3: { "3p": claudeRefusal } });
+    });
+
+    it.each([
+      { window: "5h", mark: RESET_5H, gemini5h: 1, geminiWeekly: 0.5 },
+      { window: "weekly", mark: RESET_WEEK, gemini5h: 0.5, geminiWeekly: 0.95 },
+    ])("picks an account after a Gemini $window refill with the same reset time", async ({ mark, gemini5h, geminiWeekly }) => {
+      account(stateDir(), { usage: { gemini5h, geminiWeekly } });
+      writeMarks({ default: { gemini: mark } });
+
+      const run = await resolveGemini();
+      expect(run.code, run.stderr).toBe(0);
+      expect(resolvedAccount(run.stdout)).toBe("default");
+      expect(marks()).toEqual({});
     });
 
     it("keeps a mark whose window still resets at the marked time, though that window shows 0.4% left", async () => {
