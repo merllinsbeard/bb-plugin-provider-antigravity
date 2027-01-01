@@ -119,14 +119,12 @@ export function clearExhausted(file: string, entries: readonly ExhaustionEntry[]
 }
 
 const SAME_WINDOW_MS = 5 * 60_000;
+const GEMINI_REFILL_MIN = 0.8;
 
 /**
- * A mark is stale when the live quota says the account has room for `family` and
- * no 5h or weekly window of that family resets at the marked time. agy's "Resets in"
- * lands within a second of the window that refused, so a window still resetting at
- * the mark means the refusal stands, even when that window shows a sliver left
- * (agy refuses Gemini at 99.6% used). Google also resets weekly windows early;
- * then every live reset moved away from the mark and the account is usable again.
+ * With live room for the family, a mark expires once no 5h or weekly reset matches it.
+ * Google can also refill Gemini without moving the reset. We require at least 80%
+ * left in every matching window to infer a refill because agy can refuse at 0.4% left.
  */
 export function isMarkStale(markIso: string, quota: ProviderQuota, family: ModelFamily, toleranceMs = SAME_WINDOW_MS): boolean {
   if (accountRoom(quota, family)?.usable !== true) return false;
@@ -134,6 +132,7 @@ export function isMarkStale(markIso: string, quota: ProviderQuota, family: Model
   return !quota.groups.some((group) =>
     group.buckets.some((bucket) => {
       if (bucketFamily(bucket.bucketId) !== family || (bucket.window !== "5h" && bucket.window !== "weekly")) return false;
+      if (family === "gemini" && bucket.remainingFraction >= GEMINI_REFILL_MIN) return false;
       const reset = bucket.resetsAtIso === null ? NaN : Date.parse(bucket.resetsAtIso);
       return Number.isFinite(reset) && Math.abs(reset - mark) <= toleranceMs;
     }),
